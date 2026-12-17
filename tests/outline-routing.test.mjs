@@ -138,17 +138,17 @@ test('StoryOracleAPI.run modeId forwarding, connections API, out.connMode, LoreC
     assert.match(src, /if \(out && typeof out === 'object' && typeof out\.connMode === 'string' && out\.connMode\)/);
     assert.match(src, /globalThis\.AutoRewriteAPI\.shouldDeferPostReply\(Number\(messageId\)\)/);
     assert.match(src, /globalThis\.AutoRewriteAPI\.shouldDeferPostReply\(Number\(id\)\)/);
-    assert.match(src, /lore:\s*\{[\s\S]*?listCorpora[\s\S]*?getBindingState[\s\S]*?setBindingState[\s\S]*?executeBookTool[\s\S]*?gatherForTask[\s\S]*?runWithTools/);
+    assert.match(src, /lore:\s*\{[\s\S]*?listCorpora[\s\S]*?getBindingState[\s\S]*?setBindingState[\s\S]*?askLibrarian[\s\S]*?runDirectorWithLibrarian/);
     assert.match(src, /soGatherLoreForTask\(/);
 });
 
-test('Active LoreCodex <lore_call> multi-hop loop works with zero LoreCodex LLM across Direct/Profile', async () => {
+test('Two-tier Director -> LoreCodex Librarian (<lore_call> queries -> askLibrarian) works across Direct/Profile', async () => {
     const loreEngineBlock = sliceBetween(
-        'const SO_LORE_ALLOWED_TOOLS = new Set([',
+        'const SO_LORE_DIRECTOR_GUIDE = [',
         'function soExposeHookApi() {'
     );
 
-    const executedTools = [];
+    const librarianCalls = [];
     const modelCalls = [];
     const statuses = [];
 
@@ -158,26 +158,44 @@ test('Active LoreCodex <lore_call> multi-hop loop works with zero LoreCodex LLM 
             activeCorpusId: 'oregairu',
             activeCorpusName: '我的青春恋爱喜剧果然有问题',
             effectiveMaxOrder: 5,
-            lookaheadSteps: 2,
         }),
         listCorpora: async () => [{ id: 'oregairu', name: '我的青春恋爱喜剧果然有问题', arcCount: 12, sceneCount: 60 }],
-        prepareOraclePlanning: async () => ({
-            corpusId: 'oregairu',
-            corpusName: '我的青春恋爱喜剧果然有问题',
-            orchestrationBlockText: '=== 原著进度与作者风格 ===\n当前已解锁至第5章；保持第一人称自嘲与言外之意。',
-        }),
-        executeBookTool: async (tool, args, opts) => {
-            executedTools.push({ tool, args, opts });
-            if (tool === 'lore_get_overview') {
-                return { ok: true, corpusName: '我的青春恋爱喜剧果然有问题', text: '全书目录：第1~5章已解锁；第6~7章仅防冲突摘要。' };
-            }
-            if (tool === 'lore_grep') {
-                return { ok: true, text: '命中节点 s_04（order=4）：侍奉部下午买罐装咖啡的对话。' };
-            }
-            if (tool === 'lore_read_scene') {
-                return { ok: true, text: '【原文 s_04】“MAX咖啡太甜了。”雪之下把茶杯放回托盘。' };
-            }
-            return { ok: true, text: '' };
+        askLibrarian: async (req) => {
+            librarianCalls.push(req);
+            return {
+                ok: true,
+                corpusId: 'oregairu',
+                corpusName: '我的青春恋爱喜剧果然有问题',
+                engineUsed: '司书模型检索',
+                authorStyle: { workTitle: '我的青春恋爱喜剧果然有问题', proseDigestText: '第一人称自嘲与言外之意' },
+                results: [
+                    {
+                        query: req.queries[0],
+                        guide: '第4章日常细节与第9章后续伏笔核对完成。',
+                        scenes: [
+                            {
+                                node_id: 's_04',
+                                order: 4,
+                                timelineLabel: '[第 4 章 · 当前及过往进度]',
+                                arc_title: '侍奉部日常',
+                                title: '罐装咖啡',
+                                text: '“MAX咖啡太甜了。”雪之下把茶杯放回托盘。',
+                            },
+                            {
+                                node_id: 's_09',
+                                order: 9,
+                                timelineLabel: '[第 9 章 · 后续原著章节（供核对伏笔与防止前后冲突，勿在本章提前上演）]',
+                                arc_title: '修学旅行后',
+                                title: '未说破的心意',
+                                text: '后续原文伏笔：两人仍维持表面平静，未提前挑明心意。',
+                            },
+                        ],
+                    },
+                ],
+                formattedEvidenceText:
+                    '[第 4 章 · 当前及过往进度] “MAX咖啡太甜了。”雪之下把茶杯放回托盘。\n'
+                    + '[第 9 章 · 后续原著章节（供核对伏笔与防止前后冲突，勿在本章提前上演）] 后续原文伏笔：两人仍维持表面平静，未提前挑明心意。',
+            };
         },
     };
 
@@ -186,43 +204,36 @@ test('Active LoreCodex <lore_call> multi-hop loop works with zero LoreCodex LLM 
         console,
         window: { parent: { LoreCodexAPI: mockLoreApi } },
         soCallModel: async (messages, opts) => {
-            modelCalls.push({ modeId: opts.modeId, stream: opts.stream, msgCount: messages.length, messages });
+            modelCalls.push({ modeId: opts.modeId, stream: opts.stream, messages });
             if (opts.stream === false) {
                 hopIdx++;
                 if (hopIdx === 1) {
-                    return '<lore_call>{"tool":"lore_grep","args":{"query":"MAX咖啡","limit":4}}</lore_call>';
+                    return '<lore_call>{"queries":["侍奉部喝茶与罐装咖啡的日常互动","后续章节两人关系转折与伏笔核对"]}</lore_call>';
                 }
-                if (hopIdx === 2) {
-                    return '<lore_call>```json\n{"tool":"lore_read_scene","args":{"node_id":"s_04"}}\n```</lore_call>';
-                }
-                return '<lore_done>已读到第4章原著原文，依据充分。</lore_done>';
+                return '<lore_done>已通过司书检索核对完当前与后续伏笔原文。</lore_done>';
             }
-            return '最终大纲或回答正文';
+            return '最终大纲或导演回答正文';
         },
     };
     vm.createContext(sandbox);
     vm.runInContext(
-        `${loreEngineBlock}\nthis._exports = { getLoreCodexAPI, soParseLoreCalls, soGatherLoreForTask, soRunWithLoreTools };`,
+        `${loreEngineBlock}\nthis._exports = { getLoreCodexAPI, soParseLoreQueries, soGatherLoreViaLibrarian, soRunDirectorWithLibrarian };`,
         sandbox
     );
-    const { getLoreCodexAPI, soParseLoreCalls, soGatherLoreForTask, soRunWithLoreTools } = sandbox._exports;
+    const { getLoreCodexAPI, soParseLoreQueries, soRunDirectorWithLibrarian } = sandbox._exports;
 
     // Cross-window parent lookup
     assert.equal(getLoreCodexAPI(), mockLoreApi);
 
-    // Parser handles plain, fenced JSON, ignores unknown tools
-    const parsed = soParseLoreCalls(
-        '<lore_call>{"tool":"lore_grep","args":{"query":"雪之下"}}</lore_call>'
-        + '<lore_call>{"tool":"unknown_tool","args":{}}</lore_call>'
-        + '<lore_call>```json\n{"tool":"lore_read_scene","node_id":"s_04"}\n```</lore_call>'
+    // Parser handles <lore_call> JSON queries + <lore_query> fallback
+    const parsed = soParseLoreQueries(
+        '<lore_call>```json\n{"queries":["雪之下当前态度","后续文化祭伏笔"]}\n```</lore_call>'
+        + '<lore_query>比企谷自嘲习惯</lore_query>'
     );
-    assert.equal(parsed.length, 2);
-    assert.equal(parsed[0].tool, 'lore_grep');
-    assert.equal(parsed[1].tool, 'lore_read_scene');
-    assert.equal(parsed[1].args.node_id, 's_04');
+    assert.deepEqual([...parsed], ['雪之下当前态度', '后续文化祭伏笔', '比企谷自嘲习惯']);
 
-    // Full multi-hop runWithTools using modeId: 'outline'
-    const result = await soRunWithLoreTools(
+    // Full Two-Tier Director -> Librarian run using modeId: 'outline'
+    const result = await soRunDirectorWithLibrarian(
         [
             { role: 'system', content: '你是大纲编写助手。' },
             { role: 'user', content: '帮我接着侍奉部喝茶那段写下一章大纲' },
@@ -235,23 +246,24 @@ test('Active LoreCodex <lore_call> multi-hop loop works with zero LoreCodex LLM 
         }
     );
 
-    assert.equal(result.text, '最终大纲或回答正文');
+    assert.equal(result.text, '最终大纲或导演回答正文');
     assert.equal(result.lore.ok, true);
     assert.equal(result.lore.bound, true);
-    assert.equal(result.lore.trace.length, 2);
-    assert.equal(result.lore.trace[0].tool, 'lore_grep');
-    assert.equal(result.lore.trace[1].tool, 'lore_read_scene');
+    assert.equal(result.lore.engineUsed, '司书模型检索');
+    assert.equal(result.lore.matchedSceneCount, 2);
+    assert.equal(librarianCalls.length, 1);
+    assert.deepEqual([...librarianCalls[0].queries], ['侍奉部喝茶与罐装咖啡的日常互动', '后续章节两人关系转折与伏笔核对']);
+    assert.equal(librarianCalls[0].currentOrder, 5);
     assert.match(result.lore.contextBlock, /MAX咖啡太甜了/);
-    assert.ok(statuses.some((s) => s.includes('我的青春恋爱喜剧果然有问题')));
+    assert.match(result.lore.contextBlock, /后续原文伏笔/);
+    assert.ok(statuses.some((s) => s.includes('LoreCodex 检索模型')));
 
     // Every model call used Story Oracle's 'outline' modeId!
-    assert.ok(modelCalls.length >= 4);
+    assert.equal(modelCalls.length, 3);
     for (const c of modelCalls) assert.equal(c.modeId, 'outline');
 
-    // Final model call received the actively gathered original scene in system context
+    // Final model call received the Librarian's full past + future evidence
     const finalCall = modelCalls.at(-1);
-    assert.match(finalCall.messages[0].content, /故事神谕主动查阅的原著依据/);
-    assert.match(finalCall.messages[0].content, /MAX咖啡太甜了/);
-    assert.match(src, /包括后续原著章节原文，供核对伏笔细节/);
-    assert.doesNotMatch(src, /未到当前进度的后续章节会被拦截/);
+    assert.match(finalCall.messages[0].content, /LoreCodex 司书检索模型查证结果/);
+    assert.match(finalCall.messages[0].content, /后续原文伏笔/);
 });
