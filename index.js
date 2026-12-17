@@ -48397,19 +48397,23 @@ function soMountMenuItems() {
 }
 // 在 init 末尾组装并暴露接口对象 + 派发 story-oracle-ready 事件。后续任务往这个对象里加 context / renderMarkdown /
 // run / registerMode / updateReply / addMessageAction 等。ENABLE_HOOK_API 关时整个不暴露（零行为变化）。
-// ===== 📚 LoreCodex 司书检索协作引擎（总导演模型发起查询 → 交由 LoreCodex 检索模型全书查证） =====
+// ===== 📚 LoreCodex 司书检索协作引擎（零前置额外调用：直接单次合并查询交由 LoreCodex 检索模型） =====
 const SO_LORE_DIRECTOR_GUIDE = [
     '你现在是幕后导演与原著编剧助手，身边配备了一位专门负责翻阅整本原著的 LoreCodex 检索助手（司书检索模型）。',
-    '找资料的工作全部交给 LoreCodex 检索模型完成——它会检索整本原著（包括当前进度之前以及后续原著章节的完整原文与人物底牌），并按当前故事进度标明时间线位置，帮助你准确核对伏笔细节、道具去向、人物真实态度与后续因果衔接。',
-    '',
-    '调用方式：',
-    '- 当你需要查证当前阶段原著情节、某位角色的一贯言行与关系分寸、或后续章节的伏笔与隐情（以防中间过渡与后续原著冲突）时，请直接输出：',
-    '  <lore_call>{"queries":["具体要查的原著剧情、人物细节或后续伏笔问题1","问题2"]}</lore_call>',
-    '  （每次可同时提出 1~3 个具体清晰的查询问题，只输出标签与合法 JSON，不要自己编造原著细节。）',
-    '- 当检索结果已经足够支撑回答或编写大纲（或当前问题无需查阅原著）时，请直接输出：',
-    '  <lore_done>简要说明已查到的关键依据</lore_done>',
-    '- 严守时间线呈现边界：你可以放心查阅后续原著原文来做准确铺垫与防冲突核对，但不要把后续章节才会发生的大事件提前搬到当前章上演，也不要让剧中角色提前知晓尚未发生的事。',
+    '找资料的工作全部交给 LoreCodex 检索模型完成——它会检索整本原著（包括当前进度之前以及后续原著章节的完整原文与人物底牌），并按当前故事进度标明时间线位置。',
+    '- 若确需查证原著剧情、人物细节或后续伏笔，请输出：<lore_call>{"queries":["具体查询问题"]}</lore_call>',
+    '- 若已有足够信息请直接输出：<lore_done>就绪</lore_done>',
 ].join('\n');
+
+const SO_LORE_SHORT_GREETING_RE = /^(?:你好|您好|哈喽|嗨|在吗|在不在|早安|晚安|谢谢|感谢|辛苦了|好的|好哒|收到|明白|了解|知道了|嗯+|哦+|哈哈+|呵呵+|继续|开始|测试|test|hi|hello|hey|ok|okay|thanks|thx|yes|no)[！!。.?？~～\s]*$/i;
+
+function soIsSubstantialPlotQuery(text) {
+    const clean = String(text || '').trim();
+    if (!clean) return false;
+    if (SO_LORE_SHORT_GREETING_RE.test(clean)) return false;
+    const compact = clean.replace(/[\s，。！？、,.!?;；:：~～\-—_()（）\[\]【】"'“”‘’]/g, '');
+    return compact.length >= 10;
+}
 
 function getLoreCodexAPI() {
     try {
@@ -48426,7 +48430,7 @@ function soParseLoreQueries(text) {
     const seen = new Set();
     const pushQ = (q) => {
         const clean = String(q || '').trim();
-        if (!clean || seen.has(clean) || queries.length >= 4) return;
+        if (!clean || seen.has(clean) || queries.length >= 3) return;
         seen.add(clean);
         queries.push(clean);
     };
@@ -48486,6 +48490,24 @@ function soFormatLibrarianEvidence(res) {
     return parts.join('\n\n');
 }
 
+function soFormatPlanningMetadataBlock(meta) {
+    if (!meta || typeof meta !== 'object') return '';
+    const lines = [];
+    if (meta.corpusName || meta.corpusId) {
+        lines.push('当前绑定原著书库：《' + (meta.corpusName || meta.corpusId) + '》');
+    }
+    if (meta.temporalGate && meta.temporalGate.orderLabel) {
+        lines.push('当前故事所处进度：' + meta.temporalGate.orderLabel);
+    }
+    if (meta.authorStyle && meta.authorStyle.proseDigestText) {
+        lines.push('原作者写法与风格参考：' + String(meta.authorStyle.proseDigestText).trim());
+    }
+    if (meta.authorStyle && meta.authorStyle.stylePlotCouplingText) {
+        lines.push('风格与事件规模匹配提示：' + String(meta.authorStyle.stylePlotCouplingText).trim());
+    }
+    return lines.length ? ('=== LoreCodex 原著概览与作者风格（零额外调用） ===\n' + lines.join('\n')) : '';
+}
+
 function soCountLibrarianScenes(res) {
     if (!res || typeof res !== 'object') return 0;
     if (typeof res.matchedSceneCount === 'number') return res.matchedSceneCount;
@@ -48500,11 +48522,11 @@ function soCountLibrarianScenes(res) {
 async function soGatherLoreViaLibrarian(opts = {}) {
     const lc = getLoreCodexAPI();
     if (!lc) {
-        return { ok: false, available: false, bound: false, corpusId: '', corpusName: '', engineUsed: '', authorStyle: null, matchedSceneCount: 0, results: [], trace: [], contextBlock: '' };
+        return { ok: false, available: false, bound: false, corpusId: '', corpusName: '', engineUsed: '', authorStyle: null, metadata: null, matchedSceneCount: 0, results: [], trace: [], contextBlock: '' };
     }
     const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
     const modeId = opts.modeId || 'main';
-    const maxHops = Math.min(Math.max(1, Number(opts.maxHops) || 2), 3);
+    const planMode = opts.planMode || (modeId === 'outline' ? 'outline' : modeId);
     const taskText = String(opts.taskText || '').trim();
     const contextSummary = String(opts.contextSummary || '').trim();
 
@@ -48521,39 +48543,69 @@ async function soGatherLoreViaLibrarian(opts = {}) {
     const currentOrder = opts.currentOrder != null
         ? opts.currentOrder
         : (opts.maxOrder != null ? opts.maxOrder : (binding && binding.effectiveMaxOrder != null ? binding.effectiveMaxOrder : undefined));
-    const corpusNameInitial = String((binding && binding.activeCorpusName) || corpusId || '').trim();
 
-    const canAskLibrarian = typeof lc.askLibrarian === 'function';
-    if (!corpusId && !canAskLibrarian && typeof lc.prepareOraclePlanning !== 'function') {
-        return { ok: true, available: true, bound: false, corpusId: '', corpusName: '', engineUsed: '', authorStyle: null, matchedSceneCount: 0, results: [], trace: [], contextBlock: '' };
+    // 0-LLM instant metadata (authorStyle + temporalGate + activePlotGuide) — 0 API calls!
+    let metadata = null;
+    if (typeof lc.getPlanningMetadata === 'function') {
+        try {
+            metadata = await Promise.resolve(lc.getPlanningMetadata({
+                corpusId: corpusId || undefined,
+                currentOrder,
+                lookaheadSteps: opts.lookaheadSteps,
+            }));
+        } catch (_) {}
     }
 
+    let finalCorpusId = String(corpusId || (metadata && metadata.corpusId) || '').trim();
+    let finalCorpusName = String((metadata && metadata.corpusName) || (binding && binding.activeCorpusName) || finalCorpusId || '').trim();
+    let authorStyle = (metadata && metadata.authorStyle) || null;
+    const metadataBlock = soFormatPlanningMetadataBlock(metadata);
+
+    if (!finalCorpusId) {
+        return { ok: true, available: true, bound: false, corpusId: '', corpusName: '', engineUsed: 'metadata-only', authorStyle, metadata, matchedSceneCount: 0, results: [], trace: [], contextBlock: metadataBlock };
+    }
+
+    // In normal chat mode, skip Librarian API calls on short greetings/meta chat (0 API calls, still inject free metadata!)
+    if (planMode === 'chat' && !opts.forceRetrieve && !(Array.isArray(opts.initialQueries) && opts.initialQueries.length) && !soIsSubstantialPlotQuery(taskText)) {
+        return {
+            ok: true,
+            available: true,
+            bound: true,
+            corpusId: finalCorpusId,
+            corpusName: finalCorpusName,
+            engineUsed: 'metadata-only',
+            authorStyle,
+            metadata,
+            matchedSceneCount: 0,
+            results: [],
+            trace: [],
+            contextBlock: metadataBlock,
+        };
+    }
+
+    const canAskLibrarian = typeof lc.askLibrarian === 'function';
     const collectedBlocks = [];
     const collectedResults = [];
     const trace = [];
-    const seenQueries = new Set();
-    let finalCorpusId = corpusId;
-    let finalCorpusName = corpusNameInitial;
     let engineUsed = '';
-    let authorStyle = null;
     let matchedSceneCount = 0;
 
-    async function invokeLibrarian(queries, hop) {
+    async function invokeLibrarianOnce(queries, hop) {
         const cleanQueries = (Array.isArray(queries) ? queries : [queries])
             .map((q) => String(q || '').trim())
-            .filter((q) => q && !seenQueries.has(q));
+            .filter(Boolean);
         if (!cleanQueries.length) return '';
-        for (const q of cleanQueries) seenQueries.add(q);
+        const combinedQuery = cleanQueries.join('；').slice(0, 600);
 
         if (onStatus) {
-            try { onStatus('📚 正在调用 LoreCodex 检索模型查找：「' + cleanQueries.join(' / ') + '」'); } catch (_) {}
+            try { onStatus('📚 正在调用 LoreCodex 检索模型查找：「' + combinedQuery.slice(0, 80) + '」'); } catch (_) {}
         }
 
         let res = null;
         if (canAskLibrarian) {
             res = await lc.askLibrarian({
-                queries: cleanQueries,
-                purpose: opts.purpose || opts.planMode || modeId,
+                queries: [combinedQuery],
+                purpose: opts.purpose || planMode,
                 corpusId: finalCorpusId || undefined,
                 currentOrder,
                 recentChatOverride: opts.recentChatOverride || contextSummary || undefined,
@@ -48564,8 +48616,8 @@ async function soGatherLoreViaLibrarian(opts = {}) {
             });
         } else if (typeof lc.prepareOraclePlanning === 'function') {
             res = await lc.prepareOraclePlanning({
-                mode: opts.planMode || (modeId === 'outline' ? 'outline' : modeId),
-                userText: cleanQueries.join('\n'),
+                mode: planMode,
+                userText: combinedQuery,
                 corpusId: finalCorpusId || undefined,
                 maxOrder: currentOrder,
                 arc: opts.arc,
@@ -48586,7 +48638,7 @@ async function soGatherLoreViaLibrarian(opts = {}) {
         const blockText = soFormatLibrarianEvidence(res);
         trace.push({
             hop,
-            queries: cleanQueries,
+            queries: [combinedQuery],
             engineUsed: res.engineUsed || engineUsed || 'librarian',
             scenes: scenesInCall,
             ok: true,
@@ -48595,14 +48647,9 @@ async function soGatherLoreViaLibrarian(opts = {}) {
         return blockText;
     }
 
-    // If caller supplied explicit initial queries, delegate directly to LoreCodex's Librarian first
-    if (Array.isArray(opts.initialQueries) && opts.initialQueries.length) {
-        try { await invokeLibrarian(opts.initialQueries, 0); }
-        catch (e) { console.warn('[Story Oracle] LoreCodex 初始检索跳过：', e); }
-    }
-
-    // Two-Tier Director -> Librarian loop: Story Oracle's strong model formulates queries, LoreCodex's model finds the evidence!
-    if (opts.useModelLoop !== false && (finalCorpusId || canAskLibrarian)) {
+    // Default: useModelLoop is FALSE (0 extra Director pre-calls!) -> build 1 combined query directly in JS & call askLibrarian at most ONCE.
+    // Even if a caller explicitly opts into useModelLoop: true, strictly cap at 1 hop.
+    if (opts.useModelLoop === true && canAskLibrarian) {
         const bookHeader = finalCorpusName
             ? ('当前绑定原著书库：《' + finalCorpusName + '》' + (currentOrder ? ('（当前故事所处章节序：' + currentOrder + '）') : ''))
             : '当前已连接 LoreCodex 原著书库。';
@@ -48611,67 +48658,50 @@ async function soGatherLoreViaLibrarian(opts = {}) {
             {
                 role: 'user',
                 content: [
-                    taskText ? ('当前任务 / 玩家问题：\n' + taskText.slice(0, 1500)) : '当前任务：结合原著进度与后续伏笔整理剧情依据。',
-                    contextSummary ? ('近期对话摘要：\n' + contextSummary.slice(0, 2000)) : '',
-                    collectedBlocks.length ? ('已初步查到的原著资料：\n' + collectedBlocks.join('\n\n').slice(0, 4000)) : '',
-                    '请判断是否需要调用 LoreCodex 检索模型查找原著剧情、人物细节或后续伏笔。需要查找请输出 <lore_call>{"queries":[...]}</lore_call>；若已有足够信息请直接输出 <lore_done>就绪</lore_done>。',
+                    taskText ? ('当前任务 / 玩家问题：\n' + taskText.slice(0, 1200)) : '当前任务：结合原著进度与后续伏笔整理剧情依据。',
+                    contextSummary ? ('近期对话摘要：\n' + contextSummary.slice(0, 1200)) : '',
+                    '如需调用 LoreCodex 检索模型，请输出 <lore_call>{"queries":[...]}</lore_call>；否则输出 <lore_done>就绪</lore_done>。',
                 ].filter(Boolean).join('\n\n'),
             },
         ];
-
-        for (let hop = 1; hop <= maxHops; hop++) {
-            if (opts.signal && opts.signal.aborted) break;
-            if (onStatus) {
-                try { onStatus('📚 正在由当前模型决定需要向 LoreCodex 查证的内容（第 ' + hop + '/' + maxHops + ' 轮）…'); } catch (_) {}
-            }
-            let reply = '';
-            try {
-                reply = await soCallModel(loopMessages, {
-                    modeId,
-                    stream: false,
-                    maxTokens: 700,
-                    signal: opts.signal,
-                    auto: false,
-                });
-            } catch (e) {
-                console.warn('[Story Oracle] 导演→司书检索轮次跳过：', e);
-                break;
-            }
+        try {
+            const reply = await soCallModel(loopMessages, { modeId, stream: false, maxTokens: 500, signal: opts.signal, auto: false });
             const queries = soParseLoreQueries(reply);
-            if (!queries.length) break;
-
-            let evidenceText = '';
-            try {
-                evidenceText = await invokeLibrarian(queries, hop);
-            } catch (e) {
-                console.warn('[Story Oracle] LoreCodex askLibrarian 调用失败：', e);
-                break;
+            if (queries.length) {
+                await invokeLibrarianOnce(queries, 1);
             }
-            if (!evidenceText || /<lore_done[\s>]/i.test(reply)) break;
-
-            loopMessages.push({ role: 'assistant', content: String(reply || '') });
-            loopMessages.push({
-                role: 'user',
-                content: '【LoreCodex 司书检索模型返回结果】\n' + evidenceText.slice(0, 5000)
-                    + '\n\n如需补充追问原著细节或核对后续伏笔，请继续输出 <lore_call>{"queries":[...]}</lore_call>；若信息已足够，请输出 <lore_done>就绪</lore_done>。',
-            });
+        } catch (e) {
+            console.warn('[Story Oracle] 导演单轮检索跳过：', e);
         }
-    } else if (!collectedBlocks.length && taskText) {
-        try { await invokeLibrarian([taskText.slice(0, 300)], 1); } catch (_) {}
+    } else {
+        const queryParts = [];
+        if (Array.isArray(opts.initialQueries) && opts.initialQueries.length) {
+            queryParts.push(...opts.initialQueries);
+        }
+        if (taskText) queryParts.push(taskText.slice(0, 320));
+        if (!queryParts.length && contextSummary) queryParts.push(contextSummary.slice(0, 260));
+        if (queryParts.length) {
+            try { await invokeLibrarianOnce(queryParts, 1); }
+            catch (e) { console.warn('[Story Oracle] LoreCodex askLibrarian 单次检索跳过：', e); }
+        }
     }
 
-    const contextBlock = collectedBlocks.length
-        ? ('=== LoreCodex 司书检索模型查证结果' + (finalCorpusName ? ('（《' + finalCorpusName + '》）') : '') + ' ===\n' + collectedBlocks.join('\n\n'))
-        : '';
+    const parts = [];
+    if (metadataBlock) parts.push(metadataBlock);
+    if (collectedBlocks.length) {
+        parts.push('=== LoreCodex 司书检索模型查证结果' + (finalCorpusName ? ('（《' + finalCorpusName + '》）') : '') + ' ===\n' + collectedBlocks.join('\n\n'));
+    }
+    const contextBlock = parts.join('\n\n');
 
     return {
         ok: true,
         available: true,
-        bound: Boolean(finalCorpusId || contextBlock),
+        bound: true,
         corpusId: finalCorpusId,
         corpusName: finalCorpusName,
-        engineUsed: engineUsed || (canAskLibrarian ? 'librarian' : 'legacy'),
+        engineUsed: engineUsed || (collectedBlocks.length ? 'librarian' : 'metadata-only'),
         authorStyle,
+        metadata,
         matchedSceneCount,
         results: collectedResults,
         trace,
@@ -48686,15 +48716,17 @@ async function soRunDirectorWithLibrarian(messages, opts = {}) {
         taskText: opts.taskText || lastUser,
         contextSummary: opts.contextSummary || '',
         modeId: opts.modeId || 'main',
+        planMode: opts.planMode || opts.modeId || 'main',
         purpose: opts.purpose || opts.modeId || 'main',
-        maxHops: opts.maxHops || 2,
         corpusId: opts.corpusId || '',
         currentOrder: opts.currentOrder != null ? opts.currentOrder : opts.maxOrder,
+        lookaheadSteps: opts.lookaheadSteps,
         initialQueries: opts.initialQueries,
         recentChatOverride: opts.recentChatOverride,
         signal: opts.signal,
         onStatus: opts.onStatus,
-        useModelLoop: opts.useModelLoop !== false,
+        useModelLoop: opts.useModelLoop === true,
+        forceRetrieve: opts.forceRetrieve === true,
     });
     if (lore && lore.contextBlock) {
         const sysIdx = list.findIndex((m) => m && m.role === 'system');
@@ -57585,7 +57617,7 @@ async function callCompiler(arc, waypoint, opts) {
                 planMode: 'arc',
                 arc,
                 waypoint,
-                maxHops: 2,
+                useModelLoop: false,
             });
             if (loreRes && loreRes.contextBlock) {
                 effOpts = { ...(opts || {}), _loreContextBlock: loreRes.contextBlock };
@@ -83295,7 +83327,7 @@ async function generateReply(options = {}) {
                 taskText: lastUserText,
                 modeId: advisorMode ? 'advisor' : 'main',
                 planMode: advisorMode ? 'advisor' : 'chat',
-                maxHops: 3,
+                useModelLoop: false,
             });
             if (loreRes && loreRes.contextBlock) soActiveLoreBlock = loreRes.contextBlock;
         } catch (e) { console.warn('[Story Oracle] LoreCodex 主动查阅跳过：', e); }

@@ -142,7 +142,7 @@ test('StoryOracleAPI.run modeId forwarding, connections API, out.connMode, LoreC
     assert.match(src, /soGatherLoreForTask\(/);
 });
 
-test('Two-tier Director -> LoreCodex Librarian (<lore_call> queries -> askLibrarian) works across Direct/Profile', async () => {
+test('Call-frequency guard (#46): 0 extra pre-calls, max 1 askLibrarian call, 0 calls on short chat greetings', async () => {
     const loreEngineBlock = sliceBetween(
         'const SO_LORE_DIRECTOR_GUIDE = [',
         'function soExposeHookApi() {'
@@ -158,6 +158,13 @@ test('Two-tier Director -> LoreCodex Librarian (<lore_call> queries -> askLibrar
             activeCorpusId: 'oregairu',
             activeCorpusName: '我的青春恋爱喜剧果然有问题',
             effectiveMaxOrder: 5,
+        }),
+        getPlanningMetadata: () => ({
+            enabled: true,
+            corpusId: 'oregairu',
+            corpusName: '我的青春恋爱喜剧果然有问题',
+            temporalGate: { orderLabel: '第5章' },
+            authorStyle: { workTitle: '我的青春恋爱喜剧果然有问题', proseDigestText: '第一人称自嘲与言外之意' },
         }),
         listCorpora: async () => [{ id: 'oregairu', name: '我的青春恋爱喜剧果然有问题', arcCount: 12, sceneCount: 60 }],
         askLibrarian: async (req) => {
@@ -199,40 +206,38 @@ test('Two-tier Director -> LoreCodex Librarian (<lore_call> queries -> askLibrar
         },
     };
 
-    let hopIdx = 0;
     const sandbox = {
         console,
         window: { parent: { LoreCodexAPI: mockLoreApi } },
         soCallModel: async (messages, opts) => {
             modelCalls.push({ modeId: opts.modeId, stream: opts.stream, messages });
-            if (opts.stream === false) {
-                hopIdx++;
-                if (hopIdx === 1) {
-                    return '<lore_call>{"queries":["侍奉部喝茶与罐装咖啡的日常互动","后续章节两人关系转折与伏笔核对"]}</lore_call>';
-                }
-                return '<lore_done>已通过司书检索核对完当前与后续伏笔原文。</lore_done>';
-            }
             return '最终大纲或导演回答正文';
         },
     };
     vm.createContext(sandbox);
     vm.runInContext(
-        `${loreEngineBlock}\nthis._exports = { getLoreCodexAPI, soParseLoreQueries, soGatherLoreViaLibrarian, soRunDirectorWithLibrarian };`,
+        `${loreEngineBlock}\nthis._exports = { getLoreCodexAPI, soParseLoreQueries, soIsSubstantialPlotQuery, soGatherLoreViaLibrarian, soRunDirectorWithLibrarian };`,
         sandbox
     );
-    const { getLoreCodexAPI, soParseLoreQueries, soRunDirectorWithLibrarian } = sandbox._exports;
+    const { getLoreCodexAPI, soParseLoreQueries, soIsSubstantialPlotQuery, soGatherLoreViaLibrarian, soRunDirectorWithLibrarian } = sandbox._exports;
 
-    // Cross-window parent lookup
     assert.equal(getLoreCodexAPI(), mockLoreApi);
+    assert.equal(soIsSubstantialPlotQuery('你好'), false);
+    assert.equal(soIsSubstantialPlotQuery('继续'), false);
+    assert.equal(soIsSubstantialPlotQuery('帮我接着侍奉部喝茶那段写下一章大纲'), true);
 
-    // Parser handles <lore_call> JSON queries + <lore_query> fallback
-    const parsed = soParseLoreQueries(
-        '<lore_call>```json\n{"queries":["雪之下当前态度","后续文化祭伏笔"]}\n```</lore_call>'
-        + '<lore_query>比企谷自嘲习惯</lore_query>'
-    );
-    assert.deepEqual([...parsed], ['雪之下当前态度', '后续文化祭伏笔', '比企谷自嘲习惯']);
+    // 1. Short greeting in normal chat -> 0 askLibrarian calls, 0 soCallModel pre-calls, free 0-LLM metadata injected!
+    const chatGreeting = await soGatherLoreViaLibrarian({
+        taskText: '你好呀',
+        modeId: 'main',
+        planMode: 'chat',
+    });
+    assert.equal(librarianCalls.length, 0);
+    assert.equal(modelCalls.length, 0);
+    assert.equal(chatGreeting.engineUsed, 'metadata-only');
+    assert.match(chatGreeting.contextBlock, /第一人称自嘲与言外之意/);
 
-    // Full Two-Tier Director -> Librarian run using modeId: 'outline'
+    // 2. Default outline / advisor run -> STRICTLY 0 extra soCallModel pre-calls, 1 askLibrarian call (single combined query), 1 final soCallModel call!
     const result = await soRunDirectorWithLibrarian(
         [
             { role: 'system', content: '你是大纲编写助手。' },
@@ -247,23 +252,19 @@ test('Two-tier Director -> LoreCodex Librarian (<lore_call> queries -> askLibrar
     );
 
     assert.equal(result.text, '最终大纲或导演回答正文');
-    assert.equal(result.lore.ok, true);
-    assert.equal(result.lore.bound, true);
-    assert.equal(result.lore.engineUsed, '司书模型检索');
-    assert.equal(result.lore.matchedSceneCount, 2);
     assert.equal(librarianCalls.length, 1);
-    assert.deepEqual([...librarianCalls[0].queries], ['侍奉部喝茶与罐装咖啡的日常互动', '后续章节两人关系转折与伏笔核对']);
-    assert.equal(librarianCalls[0].currentOrder, 5);
-    assert.match(result.lore.contextBlock, /MAX咖啡太甜了/);
-    assert.match(result.lore.contextBlock, /后续原文伏笔/);
+    assert.equal(librarianCalls[0].queries.length, 1);
+    assert.equal(modelCalls.length, 1);
+    assert.equal(modelCalls[0].modeId, 'outline');
+    assert.equal(result.lore.matchedSceneCount, 2);
+    assert.match(modelCalls[0].messages[0].content, /MAX咖啡太甜了/);
+    assert.match(modelCalls[0].messages[0].content, /后续原文伏笔/);
     assert.ok(statuses.some((s) => s.includes('LoreCodex 检索模型')));
 
-    // Every model call used Story Oracle's 'outline' modeId!
-    assert.equal(modelCalls.length, 3);
-    for (const c of modelCalls) assert.equal(c.modeId, 'outline');
-
-    // Final model call received the Librarian's full past + future evidence
-    const finalCall = modelCalls.at(-1);
-    assert.match(finalCall.messages[0].content, /LoreCodex 司书检索模型查证结果/);
-    assert.match(finalCall.messages[0].content, /后续原文伏笔/);
+    // Parser still handles <lore_call> JSON queries + <lore_query> fallback
+    const parsed = soParseLoreQueries(
+        '<lore_call>```json\n{"queries":["雪之下当前态度","后续文化祭伏笔"]}\n```</lore_call>'
+        + '<lore_query>比企谷自嘲习惯</lore_query>'
+    );
+    assert.deepEqual([...parsed], ['雪之下当前态度', '后续文化祭伏笔', '比企谷自嘲习惯']);
 });
