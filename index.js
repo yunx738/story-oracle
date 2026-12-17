@@ -47920,17 +47920,18 @@ function soApplyExcludeBooks(entries, exclude) {
 // 换成 mc.*，再用 soConnRun(mc, () => <原传输调用>, signal) 包住那一次传输：选的连接不存在 / 不完整 → 一个字都不发；失败 → 报错前面加上
 // 「哪个模式用的哪条连接」。没选（跟主连接一样）= mc 就是主连接、soConnRun 原样返回同一个 promise（零差异）。
 // 选择存在 s.modeConnSel[模式]：'' / 缺 = 跟主连接；'saved:<连接存档名>'；'profile:<酒馆连接配置文件 id>'（只按第一个冒号切）。
-const SO_CONN_MODES = ['main', 'advisor', 'lorebook', 'builder', 'diagnose', 'fix', 'theater'];
+const SO_CONN_MODES = ['main', 'advisor', 'lorebook', 'builder', 'diagnose', 'fix', 'theater', 'outline', 'outlineAudit'];
 // 文案 DRAFT（待 Prince 过目；候选见 docs/agent/mode-conn-wording.md，上线的是候选 A）。函数收纯文本、回纯文本——进弹窗 / 提示前另行 escapeHtml。
 const SO_CONN_COPY = {
     title: '各模式用哪个连接',
     follow: '跟主连接一样',
+    followOutline: '跟大纲编写一样',
     groupSaved: '连接存档',
     groupProfiles: '酒馆的连接配置文件',
     hint: '想让某个模式用便宜模型？先在上面把那套连接存成连接存档，再在这里选。',
     hintShared: '附加参数和提示词后处理对所有连接都生效。',
-    rows: { main: '普通聊天', advisor: '参谋', lorebook: '世界书管理', builder: '角色工坊', diagnose: '诊断（手动 + 自动）', fix: '校正（手动 + 自动）', theater: '小剧场（IF、场景、自动场景）' },
-    short: { main: '普通聊天', advisor: '参谋', lorebook: '世界书', builder: '角色工坊', diagnose: '诊断', fix: '校正', theater: '小剧场' },
+    rows: { main: '普通聊天', advisor: '参谋', lorebook: '世界书管理', builder: '角色工坊', diagnose: '诊断（手动 + 自动）', fix: '校正（手动 + 自动）', theater: '小剧场（IF、场景、自动场景）', outline: '大纲编写', outlineAudit: '大纲独立复核' },
+    short: { main: '普通聊天', advisor: '参谋', lorebook: '世界书', builder: '角色工坊', diagnose: '诊断', fix: '校正', theater: '小剧场', outline: '大纲', outlineAudit: '大纲复核' },
     fail: (mode, label, msg) => mode + '用的连接「' + label + '」失败：' + msg,
     missing: (mode, label) => mode + '选的连接「' + label + '」已经不存在了——请到设置（齿轮图标）的「连接」里重新选一个。',
     incomplete: (mode, label) => mode + '选的连接「' + label + '」没填完整（缺端点 URL 或模型）——请重新保存这份连接存档，或换一个。',
@@ -47975,7 +47976,13 @@ function soConnFor(modeId, s, profiles) {
     if (!ENABLE_MODE_CONN) return main;
     const selMap = (set.modeConnSel && typeof set.modeConnSel === 'object' && !Array.isArray(set.modeConnSel)) ? set.modeConnSel : null;
     const sel = soConnSelParse(selMap ? selMap[id] : '');
-    if (!sel.kind) return main;
+    if (!sel.kind) {
+        if (id === 'outlineAudit') {
+            const fb = soConnFor('outline', set, profiles);
+            return { ...fb, modeId: id };
+        }
+        return main;
+    }
     const none = { modeId: id, chosen: true, endpoint: '', apiKey: '', model: '', rawUrl: false, url: '', profileId: '', label: sel.key, missing: false, issue: null };
     if (sel.kind === 'saved') {
         const e = Array.isArray(set.connPresets) ? set.connPresets.find((p) => p && p.name === sel.key) : null;
@@ -47994,8 +48001,26 @@ function soConnFor(modeId, s, profiles) {
 function soConn(modeId, s = getSettings(), ctx) {
     const set = s || {};
     const id = soConnModeOf(modeId);
-    const sel = (ENABLE_MODE_CONN && set.modeConnSel && typeof set.modeConnSel === 'object') ? soConnSelParse(set.modeConnSel[id]) : { kind: '' };
+    let sel = (ENABLE_MODE_CONN && set.modeConnSel && typeof set.modeConnSel === 'object') ? soConnSelParse(set.modeConnSel[id]) : { kind: '' };
+    if (!sel.kind && id === 'outlineAudit' && ENABLE_MODE_CONN && set.modeConnSel && typeof set.modeConnSel === 'object') {
+        sel = soConnSelParse(set.modeConnSel.outline);
+    }
     return soConnFor(id, set, sel.kind === 'profile' ? getProfiles(ctx || getCtx()) : []);
+}
+function soConnSummaryOf(mc, profiles) {
+    if (!mc) return '未配置';
+    if (mc.issue === 'missing') return SO_CONN_COPY.gone(mc.label || '');
+    if (mc.issue === 'incomplete') return '（未填完整）' + (mc.label || '');
+    if (mc.kind === 'direct') {
+        if (mc.chosen && mc.label) return mc.model ? (mc.label + ' (' + mc.model + ')') : mc.label;
+        return mc.model || mc.endpoint || '直连未配置';
+    }
+    if (mc.kind === 'profile') {
+        if (mc.label) return '配置文件：' + mc.label;
+        const prof = Array.isArray(profiles) ? profiles.find((p) => p && p.id === mc.profileId) : null;
+        return '配置文件：' + ((prof && (prof.name || prof.id)) || mc.profileId || '未选择');
+    }
+    return '未配置';
 }
 // 选的连接不存在 / 不完整时给玩家看的那句；没问题 = ''。
 function soConnIssueText(mc) {
@@ -48399,8 +48424,71 @@ function soExposeHookApi() {
                 return [bbs, t].filter(Boolean).join('\n\n');
             },
         },
-        // 逃生阀（onSend 覆盖不到时才用；当前大纲版用不到）：裸模型调用 + 追加渲染一条回复。主体仍负责渲染，插件不碰 DOM。
-        run: (messages, opts) => soCallModel(messages, { ...(opts || {}), modeId: 'main' }),   // 🔌 插件恒走主连接（spec §7；不能借道选某个模式的连接）
+        // 逃生阀（onSend 覆盖不到时才用；大纲独立复核与自动大纲按 modeId 路由到对应模型）：裸模型调用 + 追加渲染一条回复。
+        run: (messages, opts) => soCallModel(messages, { ...(opts || {}), modeId: (opts && opts.modeId) ? opts.modeId : 'main' }),
+        connections: {
+            listOptions() {
+                const s = getSettings();
+                const profiles = getProfiles();
+                const mainMc = soConnFor('main', s, profiles);
+                const outlineMc = soConnFor('outline', s, profiles);
+                return {
+                    mainSummary: soConnSummaryOf(mainMc, profiles),
+                    outlineSummary: soConnSummaryOf(outlineMc, profiles),
+                    options: soModeConnOptions(s, profiles),
+                };
+            },
+            getModeSelection(modeId) {
+                const s = getSettings();
+                const id = soConnModeOf(modeId);
+                const raw = (s && s.modeConnSel && typeof s.modeConnSel === 'object' && !Array.isArray(s.modeConnSel)) ? s.modeConnSel[id] : '';
+                return soConnSelParse(raw).kind ? raw : '';
+            },
+            setModeSelection(modeId, value) {
+                const s = getSettings();
+                const id = soConnModeOf(modeId);
+                if (!(s.modeConnSel && typeof s.modeConnSel === 'object' && !Array.isArray(s.modeConnSel))) s.modeConnSel = {};
+                const clean = (typeof value === 'string' && soConnSelParse(value).kind) ? value : '';
+                if (clean) s.modeConnSel[id] = clean;
+                else delete s.modeConnSel[id];
+                save();
+                soRefreshModeConnTable();
+                updateBadge();
+                try { soHookBus.emit('connections-change', { modeId: id, value: clean }); } catch (_) {}
+                return clean;
+            },
+            getResolvedSummary(modeId) {
+                const s = getSettings();
+                const profiles = getProfiles();
+                return soConnSummaryOf(soConnFor(modeId, s, profiles), profiles);
+            },
+            openConnectionSettings(focusModeId) {
+                if (!win) return false;
+                const panel = win.querySelector('#so-settings');
+                if (!panel) return false;
+                if (!panel.classList.contains('open')) {
+                    if (ENABLE_SETTINGS_V2 && soSetV2Tab !== 'look' && !win.classList.contains('so-set-full')) soSetV2KeepScroll(true);
+                    panel.classList.add('open');
+                    win.classList.add('so-settings-open');
+                    refreshProfiles();
+                    populateSysPromptPresets();
+                    if (ENABLE_WI_CUSTOM_PICK) refreshWiCustomUI();
+                }
+                if (ENABLE_SETTINGS_V2) {
+                    soSetV2Show('conn');
+                    soSetV2PanelState();
+                }
+                const targetSel = focusModeId ? win.querySelector(`#so-mode-conn select[data-so-mode-conn="${soConnModeOf(focusModeId)}"]`) : null;
+                const scrollTarget = targetSel || win.querySelector('#so-mode-conn') || win.querySelector('#so-set-pane-conn');
+                if (scrollTarget && typeof scrollTarget.scrollIntoView === 'function') {
+                    try { scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+                }
+                if (targetSel && typeof targetSel.focus === 'function') {
+                    try { targetSel.focus(); } catch (_) {}
+                }
+                return true;
+            },
+        },
         appendReply(text, opts = {}) {
             const entry = { id: ++cidSeq, role: 'assistant', content: String(text || '') };
             const el = addMessage('assistant', entry.content, entry);
@@ -48487,8 +48575,50 @@ function soExposeHookApi() {
     try { document.dispatchEvent(new CustomEvent('story-oracle-ready', { detail: { version: SO_API_VERSION } })); }
     catch (e) { console.warn('[Story Oracle] story-oracle-ready 事件派发失败：', e); }
 }
+const SO_BUILTIN_DIRECTOR_PRESET_NAME = '导演模式（二改·沙盒架构师）';
+function soSeedBuiltinDirectorCuratedPreset(s) {
+    if (!s || typeof s !== 'object') return false;
+    if (!s.curatedPresets || typeof s.curatedPresets !== 'object' || Array.isArray(s.curatedPresets)) s.curatedPresets = {};
+    if (s.curatedPresets[SO_BUILTIN_DIRECTOR_PRESET_NAME]) return false;
+    const items = [
+        {
+            kind: 'text',
+            identifier: 'lc_echo_director_main',
+            name: 'Echo 沙盒导演大纲编写说明',
+            role: 'system',
+            content: '[系统指令：沙盒导演与剧情大纲编写模式 — 本次仅输出结构化大纲，不直接续写小说正文]\n\n你是辅助剧情与沙盒世界推演助手，代号「Echo」。\n你当前处于「大纲编写模式」：请不要输出角色扮演小说正文、直接对话演出或状态栏脚注；你的唯一任务是认真推演并按当前所选大纲模板（如 `<plot_outline>` / `<volume_outline>` / `<arc_outline>`）输出完整的大纲文档（若系统要求先输出 `<pre>...</pre>` 复核说明，则按两段式输出，且 `<pre>` 内部绝对不要出现任何 `<` 或 `>` 尖括号）。\n\n1. **忽略正文排版指令**：忽略角色卡或世界书中仅针对小说正文续写的字数下限、正文标签或状态栏格式要求。\n2. **尊重原作写作风格与自然语言表述**：若当前绑定了 LoreCodex 原著书库或特定作品角色卡，一律以该作品原作者原本的叙述基调、事件规模、推进快慢与人物塑造方式为最高参考（不对作品所属的轻小说、奇幻、科幻、武侠等题材抱持偏见）；同时避免套用现代学术批判理论术语或脱离故事背景的口号说教。大纲与正文表述使用贴合故事背景的自然语言，避免出现网络黑话、圈层术语或评论腔套话（除非角色自身设定原本就使用这类词汇）。',
+        },
+        {
+            kind: 'marker',
+            identifier: 'chatHistory',
+            name: 'Chat History',
+        },
+        {
+            kind: 'text',
+            identifier: 'lc_echo_director_cot',
+            name: '十二步沙盒推演与原著衔接准则',
+            role: 'system',
+            content: '# 沙盒世界推演 · 十二步构思与人物连贯性核查准则（内部构思参考）\n\n你在构思大纲时，请在内部逐项核对以下五项基本原则与十二步推演顺序（内部思考核对即可，不要在大纲标签外额外打印工序标题）：\n\n### 【五项贯穿基本原则】\n1. **【世界自然运转原则】**：不替玩家预设具体行动、台词、心情或成败；检验“假如玩家角色本章全程旁观不插手，外界事态是否仍能顺着各人物动机与时间线合乎情理地走到阶段终点”。\n2. **【玩家角色能力保护原则】**：矛盾与阻力必须来自各人物诉求碰撞、外部势力压力或环境固有难题；不要把玩家角色自身的能力、魔法、天赋、特殊体质或正面特质写成惹祸根源，不要设计“玩家能力失控、能量泄漏被污染、力量招致反噬诅咒”等刻意惩罚玩家的桥段。\n3. **【人物言行符合原有性格与处境】**：只写角色眼下具体关心的事务、诉求、顾虑与隐瞒的局部实情，不写死固定台词；若预设情节与人物原有性格相矛盾，应当调整情节去迁就人物性格。不要把角色写成单一刻板的符号或单纯配合推进情节的人物；不要安排像辩论赛一样句句顶嘴，也不要借人物台词生硬背诵背景设定；不要编造角色过往人生凄惨或贬低原著同伴来无根据地讨好 `{{user}}`。\n4. **【遵守当前原著进度边界与多视角原貌】**：严格守住当前已发生的原著进度与人物眼下的所知范围，任何角色都不能未卜先知后续尚未揭晓的真相；不要把原著后续章节才会发生的重要情节、重大揭秘或高潮决战提前塞进本章来凑热闹；凡是 `{{user}}` 并未真正改变前提条件的原著其他视角或场外事件，均按原著人物原本的选择自然发生。\n5. **【写作风格与事件规模一致、言外之意分寸与防速通条件】**：作品的写作风格直接决定了“多大的事才算合乎情理的事件”。例如在《我的青春恋爱喜剧果然有问题》这类第一人称心理活动丰富、注重日常相处与言外之意的作品中，叙述者兜圈子的自我调侃、日常拌嘴、买罐装咖啡、消息未回以及察言观色、说话留有余地、不轻易捅破窗户纸以维持现状，本身就是核心剧情事件——不要脱离作品风格硬塞生硬夸张的大灾难，也不要在时机未到时强行把未说破的心思直接挑明；起点自然接续上一轮对话刚结束时的现场气氛、人物位置与身边物件状态，不乱开无关新支线。\n\n### 【十二步内部构思顺序】\n第1步 梳理前文现场气氛与衔接点 → 第2步 对齐原作写作风格与事件规模 → 第3步 确认玩家受保护的能力特质 → 第4步 梳理 3-6 名关键人物的诉求、顾虑、局部内情与预计动向 → 第5步 设计 C1..Cn 线索脉络表 → 第6步 设计与明线同步的暗线 U1..U3 及细微日常迹象 → 第7步 编排 T1..T5 世界自转推进表 → 第8步 设计阶段收尾与 A/B/C 分支走向（含 4 项收尾条件与 3 项防速通条件） → 第9步 设计自然切入时机与方式 → 第10步 补充同行同伴留意点与互动反馈 → 第11步 提炼五感具体现象与 GM 知识库 → 第12步 核对五项基本原则与自然语言要求后，按所选大纲模板完整输出。',
+        },
+        {
+            kind: 'text',
+            identifier: 'lc_echo_director_reminder',
+            name: '大纲输出前核对提醒',
+            role: 'user',
+            content: '# 输出前核对提醒\n1. 严格保持上方大纲模板的首尾标签与章节结构，忽略针对小说正文的字数与状态栏要求。\n2. 确保人物言行贴合原有性格与当下处境、保护玩家能力特质、不把后续章节的重要情节提前写出，并自然衔接前文现场；大纲表述使用贴合故事背景的自然语言，避免任何网络黑话或圈层术语。若要求先输出 pre 复核块，pre 内部绝对不要出现任何尖括号字符。',
+        },
+    ];
+    s.curatedPresets[SO_BUILTIN_DIRECTOR_PRESET_NAME] = {
+        updatedAt: 1766000000000,
+        source: 'story-oracle-builtin-v1',
+        items,
+        prompts: items,
+    };
+    return true;
+}
 function init() {
     const s = getSettings();
+    try { if (soSeedBuiltinDirectorCuratedPreset(s)) save(); } catch (_) {}
     // Tier 0 ④（1.25.0，Prince 定案）：一次性把老用户仍停在旧默认（-1 全部前文 / 世界书 / 概要 开）的手动校正键迁到
     // 精简默认，并告知一次。放在 buildWindow 之前 → UI 直接显示迁移后的值。仅翻【仍等于旧默认】的键（自定义值不动）。
     try {
@@ -56166,6 +56296,7 @@ async function nbeatGenerate(opts = {}) {
 // 再按【那一刻】的最新一楼判：同一格只自动跑一次、已有结果 / 在途都不重复花钱。
 async function nbeatOnMessageReceived(id, type) {
     if (!ENABLE_NEXT_BEAT) return;
+    if ((type === 'normal' || !type) && globalThis.AutoRewriteAPI && typeof globalThis.AutoRewriteAPI.shouldDeferPostReply === 'function' && globalThis.AutoRewriteAPI.shouldDeferPostReply(Number(id))) return;
     const s = getSettings();
     if (!s.nextBeatEnabled || !s.nextBeatAuto || type === 'first_message') return;
     const t0 = Date.now();
@@ -57075,7 +57206,9 @@ function buildCompilerMessages(arc, waypoint, opts, statStr, wiStr) {
         `篇幅感：${span.label}（${span.range}）　·　当前：第 ${shape.index} / ${shape.total} 拍（不含已跳过）　·　本拍的弧线角色：${ARC_SHAPE_ROLES[shape.role]}`,
         `路标列表：\n${wpList}`,
     ];
-    for (const b of fullContextBlocks(ctx, s, wiStr)) parts.push(b);   // 全量匹配：角色卡 + 世界书
+    const loreExtra = (globalThis.LoreCodexAPI && typeof globalThis.LoreCodexAPI.getOracleProviderBlock === 'function') ? (globalThis.LoreCodexAPI.getOracleProviderBlock() || '') : '';
+    const mergedWiStr = loreExtra ? [wiStr || '', loreExtra].filter(Boolean).join('\n\n') : wiStr;
+    for (const b of fullContextBlocks(ctx, s, mergedWiStr)) parts.push(b);   // 全量匹配：角色卡 + 世界书
     if (transcript) parts.push('=== 最近剧情（自本拍开始以来）===\n' + transcript);
     if (statStr) parts.push('=== 当前变量状态（剧情硬事实，方案不得与之矛盾）===\n' + statStr);
     if (revealed) parts.push('=== 已推进过的拍（勿原样重复）===\n' + revealed);
@@ -57098,6 +57231,10 @@ function buildCompilerMessages(arc, waypoint, opts, statStr, wiStr) {
 
 // 一次编译调用：取当前变量状态 + 组装消息 + 走现有连接（direct / profile，非流式）。
 async function callCompiler(arc, waypoint, opts) {
+    if (globalThis.LoreCodexAPI && typeof globalThis.LoreCodexAPI.prepareOraclePlanning === 'function') {
+        try { await globalThis.LoreCodexAPI.prepareOraclePlanning({ mode: 'arc', arc, waypoint }); }
+        catch (e) { console.warn('[Story Oracle] LoreCodex arc prepareOraclePlanning 跳过：', e); }
+    }
     const s = getSettings();
     let statStr = '';
     try { const st = await getMvuStatData(); if (st) statStr = soStatForPrompt(st); } catch (e) { /* no MVU */ }
@@ -62332,6 +62469,7 @@ async function awaitFixMvuBoundary(s, compatSession, capturedChatId) {
 }
 
 async function maybePostReply(messageId, type) {
+    if ((type === 'normal' || !type) && globalThis.AutoRewriteAPI && typeof globalThis.AutoRewriteAPI.shouldDeferPostReply === 'function' && globalThis.AutoRewriteAPI.shouldDeferPostReply(Number(messageId))) return;
     const ctx = getCtx(); if (!ctx) return;
     const s = getSettings();
     // 编排门控：autoFixEnabled 走【本聊天】生效配置（Phase 4 per-chat 迁移）；autoDiagnoseEnabled
@@ -73938,7 +74076,10 @@ const SO_MODE_PRESET_CHECKBOX_IDS = {
 function soModeConnOptions(s, profiles) {
     const out = [{ value: '', label: SO_CONN_COPY.follow, group: '' }];
     for (const p of (s && Array.isArray(s.connPresets)) ? s.connPresets : []) {
-        if (p && typeof p.name === 'string' && p.name) out.push({ value: 'saved:' + p.name, label: p.name, group: 'saved' });
+        if (p && typeof p.name === 'string' && p.name) {
+            const m = (typeof p.model === 'string' && p.model.trim()) ? (' (' + p.model.trim() + ')') : '';
+            out.push({ value: 'saved:' + p.name, label: p.name + m, group: 'saved', name: p.name, model: p.model || '' });
+        }
     }
     for (const p of Array.isArray(profiles) ? profiles : []) {
         if (p && p.id) out.push({ value: 'profile:' + p.id, label: String(p.name || p.id), group: 'profile' });
@@ -74006,7 +74147,7 @@ function soRefreshModeConnTable() {
     for (const sel of win.querySelectorAll('select[data-so-mode-conn]')) {
         const id = sel.dataset.soModeConn;
         sel.innerHTML = '';
-        sel.appendChild(mkOpt('', SO_CONN_COPY.follow));
+        sel.appendChild(mkOpt('', id === 'outlineAudit' ? (SO_CONN_COPY.followOutline || '跟大纲编写一样') : SO_CONN_COPY.follow));
         for (const [group, label] of [['saved', SO_CONN_COPY.groupSaved], ['profile', SO_CONN_COPY.groupProfiles]]) {
             const items = opts.filter((o) => o.group === group);
             if (!items.length) continue;
@@ -74026,6 +74167,7 @@ function soRefreshModeConnTable() {
         }
     }
     updateBadge();   // 复审 M5：连接存档存 / 删、配置文件刷新之后标题栏跟着变（打开的那个模式可能正用着它）
+    try { soHookBus.emit('connections-change', {}); } catch (_) {}
 }
 
 /* ------------------------------------------------------------------ *
@@ -82784,18 +82926,27 @@ async function generateReply(options = {}) {
 
     // 🔌 复审 M1：连接按【建提示词这一刻】的模式取（与 buildMessages 同一段同步代码）——下面等知识库时玩家点了别的模式，
     // 这份提示词也不会被发到那个模式的连接上。
-    const connMode = soConnModeOf(currentOracleMode());
+    let connMode = soConnModeOf(currentOracleMode());
     const modeOwner = soLiveAllOn() ? soModeOwnerNow() : null;   // 🎚 Stage 3：世界书 / 诊断 / 手动校正 / 工坊（同一刻取）；普通聊天 / 参谋 / 插件模式 = null
+    if (!liveOwner && !activeRegisteredModeId && !diagnoseMode && !lorebookMode && !fixMode && !builderMode && globalThis.LoreCodexAPI && typeof globalThis.LoreCodexAPI.prepareOraclePlanning === 'function') {
+        try {
+            const lastUserText = [...convoForPrompt(rv ? rv.history : undefined)].reverse().find((e) => e && e.role === 'user')?.content || '';
+            await globalThis.LoreCodexAPI.prepareOraclePlanning({ mode: advisorMode ? 'advisor' : 'chat', userText: lastUserText });
+        } catch (e) { console.warn('[Story Oracle] LoreCodex prepareOraclePlanning 跳过：', e); }
+    }
     let messages;
     if (liveOwner) {
         // 🎚 实时：不跑 buildMessages（也就不套内置破限——实时预设本身就是破限）；ST 在引擎里按预设拼。这里只记下这一趟的侧聊轮次。
         messages = [];
         liveJob.turns = convoForPrompt(rv ? rv.history : undefined);
     } else if (activeRegisteredModeId && registeredModes.has(activeRegisteredModeId)) {
-        // Hook API：注册模式由插件 onSend 决定发什么（返回 system 字符串或 {system, messages}）。插件负责自己的宏替换。
+        // Hook API：注册模式由插件 onSend 决定发什么（返回 system 字符串或 {system, messages, connMode?}）。插件负责自己的宏替换。
         const rspec = registeredModes.get(activeRegisteredModeId);
         const userText = [...convoForPrompt()].reverse().find((e) => e.role === 'user')?.content || '';   // TBW spec B（S7）：经发送闸
         let out; try { out = await rspec.onSend(userText, getCtx(), window.StoryOracleAPI); } catch (e) { console.warn('[Story Oracle] 注册模式 onSend 出错：', e); out = ''; }
+        if (out && typeof out === 'object' && typeof out.connMode === 'string' && out.connMode) {
+            connMode = soConnModeOf(out.connMode);
+        }
         messages = soNormalizeOnSend(out, { userText, historyMode: rspec.historyMode }).messages;
     } else if (rv) {
         // 重新生成 / 续写：这一趟的侧聊历史 = 目标之前（续写含目标 + 续写指令）。只在这句同步调用里生效。
@@ -82829,8 +82980,8 @@ async function generateReply(options = {}) {
     // 这里没有单独的闸（重新生成 / 续写 / 重试都从这进）：选的连接不存在 → soConnRun 拒发 → 走下面的错误气泡 + 「↻ 重试」。
     const mc = soConn(connMode, s);
     lastPromptMeta = {
-        mode: diagnoseMode ? '诊断' : (lorebookMode ? '世界书' : (advisorMode ? '参谋' : (fixMode ? '校正' : (builderMode ? '角色工坊' : '聊天')))),
-        target: mc.kind === 'direct' ? (mc.model || '直连') : '配置文件',
+        mode: activeRegisteredModeId ? (SO_CONN_COPY.short[connMode] || activeRegisteredModeId) : (diagnoseMode ? '诊断' : (lorebookMode ? '世界书' : (advisorMode ? '参谋' : (fixMode ? '校正' : (builderMode ? '角色工坊' : '聊天'))))),
+        target: mc.kind === 'direct' ? (mc.model || '直连') : (mc.label || '配置文件'),
         chars: lastPrompt.reduce((n, m) => n + (m.content ? m.content.length : 0), 0),
         time: new Date().toLocaleTimeString(),
     };
