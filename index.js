@@ -48397,6 +48397,290 @@ function soMountMenuItems() {
 }
 // 在 init 末尾组装并暴露接口对象 + 派发 story-oracle-ready 事件。后续任务往这个对象里加 context / renderMarkdown /
 // run / registerMode / updateReply / addMessageAction 等。ENABLE_HOOK_API 关时整个不暴露（零行为变化）。
+// ===== 📚 LoreCodex 原著书库主动查阅引擎（跨窗口发现 + 模型自主多轮 <lore_call> 工具调用） =====
+const SO_LORE_ALLOWED_TOOLS = new Set([
+    'lore_get_overview',
+    'lore_get_arc_scenes',
+    'lore_grep',
+    'lore_read_scene',
+    'lore_get_character',
+]);
+
+const SO_LORE_TOOL_GUIDE = [
+    '你现在可以主动翻阅当前绑定的 LoreCodex 原著书库（本地毫秒级检索，不依赖任何外部检索小模型）。',
+    '可用工具列表（每次可输出 1~4 个 <lore_call> 标签，只输出标签与合法 JSON，不要编造书库中不存在的情节）：',
+    '1. 查看全书概览、原作者写法特点、已解锁目录与后续防冲突目录：',
+    '   <lore_call>{"tool":"lore_get_overview","args":{}}</lore_call>',
+    '2. 查看指定分卷/分幕下的场景列表（已解锁场景可继续读原文；后续未发生章节仅返回简短梗概供防冲突参考）：',
+    '   <lore_call>{"tool":"lore_get_arc_scenes","args":{"arc_id":"分幕ID"}}</lore_call>',
+    '3. 按关键词、人名、地名或事件在全书检索匹配段落与节点：',
+    '   <lore_call>{"tool":"lore_grep","args":{"query":"关键词","limit":6}}</lore_call>',
+    '4. 读取指定已解锁场景节点的原著原文（未到当前进度的后续章节会被拦截，只返回简短梗概并禁止提前写出）：',
+    '   <lore_call>{"tool":"lore_read_scene","args":{"node_id":"节点ID"}}</lore_call>',
+    '5. 查阅某位角色在当前进度内的出场经历、关系设定与人物要点：',
+    '   <lore_call>{"tool":"lore_get_character","args":{"name":"角色名"}}</lore_call>',
+    '',
+    '执行规则：',
+    '- 如果还需要查阅具体分幕、人物经历或原文细节以保证剧情衔接与写作风格贴合原著，请直接输出 <lore_call>{...}</lore_call>。',
+    '- 如果已经查到足够依据（或当前问题无需再翻书），请直接输出 <lore_done>简要说明已查到的关键依据</lore_done> 结束查阅。',
+    '- 严格遵守当前原著进度上限：后续未发生章节的梗概仅用于避免设定矛盾与提前剧透，绝不可提前写成已经发生的情节。',
+].join('\n');
+
+function getLoreCodexAPI() {
+    try {
+        if (typeof globalThis !== 'undefined' && globalThis.LoreCodexAPI) return globalThis.LoreCodexAPI;
+        if (typeof window !== 'undefined' && window.LoreCodexAPI) return window.LoreCodexAPI;
+        if (typeof window !== 'undefined' && window.parent && window.parent !== window && window.parent.LoreCodexAPI) return window.parent.LoreCodexAPI;
+    } catch (_) {}
+    return null;
+}
+
+function soParseLoreCalls(text) {
+    const raw = String(text || '');
+    const calls = [];
+    const re = /<lore_call>([\s\S]*?)<\/lore_call>/gi;
+    let m;
+    while ((m = re.exec(raw)) !== null && calls.length < 6) {
+        let body = String(m[1] || '').trim();
+        body = body.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+        if (!body) continue;
+        try {
+            const parsed = JSON.parse(body);
+            const tool = String(parsed && parsed.tool || '').trim();
+            if (!SO_LORE_ALLOWED_TOOLS.has(tool)) continue;
+            const args = (parsed && parsed.args && typeof parsed.args === 'object' && !Array.isArray(parsed.args))
+                ? parsed.args
+                : Object.fromEntries(Object.entries(parsed || {}).filter(([k]) => k !== 'tool' && k !== 'args'));
+            calls.push({ tool, args });
+        } catch (_) {}
+    }
+    return calls;
+}
+
+function soFormatLoreToolLabel(call) {
+    const args = (call && call.args) || {};
+    if (call.tool === 'lore_get_overview') return '查看原著概览与目录';
+    if (call.tool === 'lore_get_arc_scenes') return '查看分幕「' + (args.arc_id || '') + '」场景列表';
+    if (call.tool === 'lore_grep') return '搜索「' + (args.query || '') + '」';
+    if (call.tool === 'lore_read_scene') return '阅读原文节点「' + (args.node_id || '') + '」';
+    if (call.tool === 'lore_get_character') return '查阅角色「' + (args.name || '') + '」';
+    return call.tool;
+}
+
+function soStringifyLoreToolResult(res, maxLen = 3600) {
+    if (res == null) return '';
+    if (typeof res === 'string') return res.slice(0, maxLen);
+    if (typeof res.text === 'string' && res.text.trim()) return res.text.trim().slice(0, maxLen);
+    if (typeof res.formatted === 'string' && res.formatted.trim()) return res.formatted.trim().slice(0, maxLen);
+    try {
+        return JSON.stringify(res, null, 2).slice(0, maxLen);
+    } catch (_) {
+        return String(res).slice(0, maxLen);
+    }
+}
+
+async function soGatherLoreForTask(opts = {}) {
+    const lc = getLoreCodexAPI();
+    if (!lc) {
+        return { ok: false, available: false, bound: false, corpusId: '', corpusName: '', planCtx: null, overview: null, gatheredEvidence: [], trace: [], contextBlock: '' };
+    }
+    const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
+    const modeId = opts.modeId || 'main';
+    const maxHops = Math.min(Math.max(1, Number(opts.maxHops) || 3), 4);
+    const taskText = String(opts.taskText || '').trim();
+    const contextSummary = String(opts.contextSummary || '').trim();
+
+    let binding = (typeof lc.getBindingState === 'function') ? lc.getBindingState() : null;
+    let corpusId = String(opts.corpusId || (binding && binding.activeCorpusId) || '').trim();
+    if (!corpusId && typeof lc.listCorpora === 'function') {
+        try {
+            await lc.listCorpora();
+            binding = (typeof lc.getBindingState === 'function') ? lc.getBindingState() : binding;
+            corpusId = String(opts.corpusId || (binding && binding.activeCorpusId) || '').trim();
+        } catch (_) {}
+    }
+
+    const toolOpts = {
+        corpusId: corpusId || undefined,
+        maxOrder: opts.maxOrder != null ? opts.maxOrder : (binding && binding.effectiveMaxOrder != null ? binding.effectiveMaxOrder : undefined),
+        lookaheadSteps: opts.lookaheadSteps != null ? opts.lookaheadSteps : (binding && binding.lookaheadSteps != null ? binding.lookaheadSteps : undefined),
+    };
+
+    let planCtx = null;
+    if (typeof lc.prepareOraclePlanning === 'function') {
+        try {
+            planCtx = await lc.prepareOraclePlanning({
+                mode: opts.planMode || (modeId === 'outline' ? 'outline' : modeId),
+                userText: taskText,
+                corpusId: toolOpts.corpusId,
+                maxOrder: toolOpts.maxOrder,
+                lookaheadSteps: toolOpts.lookaheadSteps,
+                arc: opts.arc,
+                waypoint: opts.waypoint,
+                signal: opts.signal,
+            });
+        } catch (e) {
+            console.warn('[Story Oracle] LoreCodex prepareOraclePlanning 跳过：', e);
+        }
+    }
+
+    if (!corpusId && planCtx && planCtx.corpusId) {
+        corpusId = String(planCtx.corpusId).trim();
+        toolOpts.corpusId = corpusId || undefined;
+    }
+
+    let overview = null;
+    let overviewText = '';
+    if (corpusId && typeof lc.executeBookTool === 'function') {
+        try {
+            overview = await lc.executeBookTool('lore_get_overview', {}, toolOpts);
+            overviewText = soStringifyLoreToolResult(overview, 4200);
+        } catch (e) {
+            console.warn('[Story Oracle] LoreCodex lore_get_overview 失败：', e);
+        }
+    }
+
+    const corpusName = String(
+        (planCtx && planCtx.corpusName)
+        || (overview && (overview.corpusName || overview.title || overview.name))
+        || (binding && binding.activeCorpusName)
+        || corpusId
+        || ''
+    ).trim();
+
+    if (!corpusId && !(planCtx && planCtx.orchestrationBlockText)) {
+        return { ok: true, available: true, bound: false, corpusId: '', corpusName: '', planCtx, overview, gatheredEvidence: [], trace: [], contextBlock: '' };
+    }
+
+    const gatheredEvidence = [];
+    const trace = [];
+    const seenKeys = new Set();
+
+    // Model-driven multi-hop <lore_call> loop using Story Oracle's OWN selected model (works on Direct + ST Profiles!)
+    if (opts.useModelLoop !== false && corpusId && typeof lc.executeBookTool === 'function') {
+        const baseline = [
+            planCtx && planCtx.orchestrationBlockText ? planCtx.orchestrationBlockText : '',
+            overviewText ? ('=== 原著书库概览与目录 ===\n' + overviewText) : '',
+        ].filter(Boolean).join('\n\n').slice(0, 7500);
+
+        const loopMessages = [
+            { role: 'system', content: SO_LORE_TOOL_GUIDE + (baseline ? ('\n\n' + baseline) : '') },
+            {
+                role: 'user',
+                content: [
+                    taskText ? ('当前任务 / 玩家问题：\n' + taskText.slice(0, 1500)) : '当前任务：结合原著进度与原作风格整理相关剧情依据。',
+                    contextSummary ? ('近期对话摘要：\n' + contextSummary.slice(0, 2000)) : '',
+                    '请判断是否需要主动翻阅原著具体分幕、人物设定或原文片段。需要查阅请输出 <lore_call>{...}</lore_call>；若已有足够信息请直接输出 <lore_done>就绪</lore_done>。',
+                ].filter(Boolean).join('\n\n'),
+            },
+        ];
+
+        for (let hop = 1; hop <= maxHops; hop++) {
+            if (opts.signal && opts.signal.aborted) break;
+            if (onStatus) {
+                try { onStatus('📚 正在通过当前模型翻阅原著《' + (corpusName || corpusId) + '》（第 ' + hop + '/' + maxHops + ' 轮查阅）…'); } catch (_) {}
+            }
+            let reply = '';
+            try {
+                reply = await soCallModel(loopMessages, {
+                    modeId,
+                    stream: false,
+                    maxTokens: 900,
+                    signal: opts.signal,
+                    auto: false,
+                });
+            } catch (e) {
+                console.warn('[Story Oracle] 主动翻阅原著工具循环跳过：', e);
+                break;
+            }
+            const calls = soParseLoreCalls(reply);
+            if (!calls.length) break;
+
+            const hopResults = [];
+            for (const c of calls) {
+                const dedupKey = c.tool + ':' + JSON.stringify(c.args || {});
+                if (seenKeys.has(dedupKey)) continue;
+                seenKeys.add(dedupKey);
+                const label = soFormatLoreToolLabel(c);
+                if (onStatus) {
+                    try { onStatus('📚 正在翻阅原著：《' + (corpusName || corpusId) + '》 → ' + label); } catch (_) {}
+                }
+                let res;
+                try {
+                    res = await lc.executeBookTool(c.tool, c.args || {}, toolOpts);
+                } catch (err) {
+                    res = { ok: false, error: err && err.message ? err.message : String(err) };
+                }
+                const textRes = soStringifyLoreToolResult(res, 3200);
+                trace.push({ hop, tool: c.tool, args: c.args || {}, label, ok: res ? res.ok !== false : false });
+                if (textRes) {
+                    gatheredEvidence.push({ tool: c.tool, label, text: textRes });
+                    hopResults.push('【工具结果 · ' + label + '】\n' + textRes);
+                }
+            }
+            if (!hopResults.length || /<lore_done[\s>]/i.test(reply)) break;
+            loopMessages.push({ role: 'assistant', content: String(reply || '') });
+            loopMessages.push({
+                role: 'user',
+                content: hopResults.join('\n\n') + '\n\n如需继续深入查阅原文片段，请继续输出 <lore_call>；若信息已足够，请输出 <lore_done>就绪</lore_done>。',
+            });
+        }
+    }
+
+    const blockParts = [];
+    if (planCtx && planCtx.orchestrationBlockText) {
+        blockParts.push(planCtx.orchestrationBlockText);
+    } else if (overviewText) {
+        blockParts.push('=== LoreCodex 原著书库参考：《' + (corpusName || corpusId) + '》 ===\n' + overviewText);
+    }
+    if (gatheredEvidence.length) {
+        blockParts.push(
+            '=== 故事神谕主动查阅的原著依据 ===\n'
+            + gatheredEvidence.map((g, i) => '[' + (i + 1) + '] ' + g.label + '\n' + g.text).join('\n\n')
+        );
+    }
+    const contextBlock = blockParts.filter(Boolean).join('\n\n');
+    return {
+        ok: true,
+        available: true,
+        bound: true,
+        corpusId,
+        corpusName,
+        planCtx,
+        overview,
+        gatheredEvidence,
+        trace,
+        contextBlock,
+    };
+}
+
+async function soRunWithLoreTools(messages, opts = {}) {
+    const list = Array.isArray(messages) ? messages.map((m) => ({ ...m })) : [];
+    const lastUser = [...list].reverse().find((m) => m && m.role === 'user')?.content || '';
+    const lore = await soGatherLoreForTask({
+        taskText: opts.taskText || lastUser,
+        contextSummary: opts.contextSummary || '',
+        modeId: opts.modeId || 'main',
+        maxHops: opts.maxHops || 3,
+        corpusId: opts.corpusId || '',
+        maxOrder: opts.maxOrder,
+        lookaheadSteps: opts.lookaheadSteps,
+        signal: opts.signal,
+        onStatus: opts.onStatus,
+        useModelLoop: opts.useModelLoop !== false,
+    });
+    if (lore && lore.contextBlock) {
+        const sysIdx = list.findIndex((m) => m && m.role === 'system');
+        if (sysIdx >= 0) {
+            list[sysIdx] = { ...list[sysIdx], content: String(list[sysIdx].content || '') + '\n\n' + lore.contextBlock };
+        } else {
+            list.unshift({ role: 'system', content: lore.contextBlock });
+        }
+    }
+    const text = await soCallModel(list, { ...(opts || {}), modeId: (opts && opts.modeId) ? opts.modeId : 'main' });
+    return opts.withMeta ? { text, lore } : text;
+}
+
 function soExposeHookApi() {
     if (!ENABLE_HOOK_API) return;
     window.StoryOracleAPI = {
@@ -48488,6 +48772,29 @@ function soExposeHookApi() {
                 }
                 return true;
             },
+        },
+        lore: {
+            getAPI: () => getLoreCodexAPI(),
+            isAvailable: () => Boolean(getLoreCodexAPI()),
+            listCorpora: async () => {
+                const lc = getLoreCodexAPI();
+                return (lc && typeof lc.listCorpora === 'function') ? await lc.listCorpora() : [];
+            },
+            getBindingState: () => {
+                const lc = getLoreCodexAPI();
+                return (lc && typeof lc.getBindingState === 'function') ? lc.getBindingState() : null;
+            },
+            setBindingState: async (patch) => {
+                const lc = getLoreCodexAPI();
+                return (lc && typeof lc.setBindingState === 'function') ? await lc.setBindingState(patch) : null;
+            },
+            executeBookTool: async (toolName, args, opts) => {
+                const lc = getLoreCodexAPI();
+                if (!lc || typeof lc.executeBookTool !== 'function') return { ok: false, error: 'LoreCodex 未就绪' };
+                return await lc.executeBookTool(toolName, args, opts);
+            },
+            gatherForTask: (opts) => soGatherLoreForTask(opts),
+            runWithTools: (messages, opts) => soRunWithLoreTools(messages, opts),
         },
         appendReply(text, opts = {}) {
             const entry = { id: ++cidSeq, role: 'assistant', content: String(text || '') };
@@ -57206,7 +57513,9 @@ function buildCompilerMessages(arc, waypoint, opts, statStr, wiStr) {
         `篇幅感：${span.label}（${span.range}）　·　当前：第 ${shape.index} / ${shape.total} 拍（不含已跳过）　·　本拍的弧线角色：${ARC_SHAPE_ROLES[shape.role]}`,
         `路标列表：\n${wpList}`,
     ];
-    const loreExtra = (globalThis.LoreCodexAPI && typeof globalThis.LoreCodexAPI.getOracleProviderBlock === 'function') ? (globalThis.LoreCodexAPI.getOracleProviderBlock() || '') : '';
+    const lcApi = getLoreCodexAPI();
+    const loreExtra = (opts && opts._loreContextBlock)
+        || (lcApi && typeof lcApi.getOracleProviderBlock === 'function' ? (lcApi.getOracleProviderBlock() || '') : '');
     const mergedWiStr = loreExtra ? [wiStr || '', loreExtra].filter(Boolean).join('\n\n') : wiStr;
     for (const b of fullContextBlocks(ctx, s, mergedWiStr)) parts.push(b);   // 全量匹配：角色卡 + 世界书
     if (transcript) parts.push('=== 最近剧情（自本拍开始以来）===\n' + transcript);
@@ -57231,16 +57540,30 @@ function buildCompilerMessages(arc, waypoint, opts, statStr, wiStr) {
 
 // 一次编译调用：取当前变量状态 + 组装消息 + 走现有连接（direct / profile，非流式）。
 async function callCompiler(arc, waypoint, opts) {
-    if (globalThis.LoreCodexAPI && typeof globalThis.LoreCodexAPI.prepareOraclePlanning === 'function') {
-        try { await globalThis.LoreCodexAPI.prepareOraclePlanning({ mode: 'arc', arc, waypoint }); }
-        catch (e) { console.warn('[Story Oracle] LoreCodex arc prepareOraclePlanning 跳过：', e); }
+    let effOpts = opts;
+    if (getLoreCodexAPI()) {
+        try {
+            const loreRes = await soGatherLoreForTask({
+                taskText: '弧线贯穿线：' + (arc && arc.throughline || '') + '；当前路标：' + (waypoint && waypoint.intent || ''),
+                modeId: 'advisor',
+                planMode: 'arc',
+                arc,
+                waypoint,
+                maxHops: 2,
+            });
+            if (loreRes && loreRes.contextBlock) {
+                effOpts = { ...(opts || {}), _loreContextBlock: loreRes.contextBlock };
+            }
+        } catch (e) {
+            console.warn('[Story Oracle] LoreCodex arc 主动查阅跳过：', e);
+        }
     }
     const s = getSettings();
     let statStr = '';
     try { const st = await getMvuStatData(); if (st) statStr = soStatForPrompt(st); } catch (e) { /* no MVU */ }
     let wiStr = '';
     if (COMPILER_FULL_CONTEXT) { try { wiStr = await buildWorldInfo(wiContextMode(s), arcScanText(arc)); } catch (e) { /* no WI */ } }
-    const messages = buildCompilerMessages(arc, waypoint, opts, statStr, wiStr);
+    const messages = buildCompilerMessages(arc, waypoint, effOpts, statStr, wiStr);
     const maxTokens = Math.max(Number(s.maxTokens) || 0, ARC_CALL_MAX_TOKENS);
     return await arcCall(messages, maxTokens);   // 护栏 + 实时缓冲 + 流式分发
 }
@@ -82928,17 +83251,25 @@ async function generateReply(options = {}) {
     // 这份提示词也不会被发到那个模式的连接上。
     let connMode = soConnModeOf(currentOracleMode());
     const modeOwner = soLiveAllOn() ? soModeOwnerNow() : null;   // 🎚 Stage 3：世界书 / 诊断 / 手动校正 / 工坊（同一刻取）；普通聊天 / 参谋 / 插件模式 = null
-    if (!liveOwner && !activeRegisteredModeId && !diagnoseMode && !lorebookMode && !fixMode && !builderMode && globalThis.LoreCodexAPI && typeof globalThis.LoreCodexAPI.prepareOraclePlanning === 'function') {
+    let soActiveLoreBlock = '';
+    if (!activeRegisteredModeId && !diagnoseMode && !lorebookMode && !fixMode && !builderMode && getLoreCodexAPI()) {
         try {
             const lastUserText = [...convoForPrompt(rv ? rv.history : undefined)].reverse().find((e) => e && e.role === 'user')?.content || '';
-            await globalThis.LoreCodexAPI.prepareOraclePlanning({ mode: advisorMode ? 'advisor' : 'chat', userText: lastUserText });
-        } catch (e) { console.warn('[Story Oracle] LoreCodex prepareOraclePlanning 跳过：', e); }
+            const loreRes = await soGatherLoreForTask({
+                taskText: lastUserText,
+                modeId: advisorMode ? 'advisor' : 'main',
+                planMode: advisorMode ? 'advisor' : 'chat',
+                maxHops: 3,
+            });
+            if (loreRes && loreRes.contextBlock) soActiveLoreBlock = loreRes.contextBlock;
+        } catch (e) { console.warn('[Story Oracle] LoreCodex 主动查阅跳过：', e); }
     }
     let messages;
     if (liveOwner) {
         // 🎚 实时：不跑 buildMessages（也就不套内置破限——实时预设本身就是破限）；ST 在引擎里按预设拼。这里只记下这一趟的侧聊轮次。
         messages = [];
         liveJob.turns = convoForPrompt(rv ? rv.history : undefined);
+        if (soActiveLoreBlock) liveJob.kbText = [liveJob.kbText, soActiveLoreBlock].filter(Boolean).join('\n\n');
     } else if (activeRegisteredModeId && registeredModes.has(activeRegisteredModeId)) {
         // Hook API：注册模式由插件 onSend 决定发什么（返回 system 字符串或 {system, messages, connMode?}）。插件负责自己的宏替换。
         const rspec = registeredModes.get(activeRegisteredModeId);
@@ -82954,6 +83285,12 @@ async function generateReply(options = {}) {
         try { messages = buildMessages(); } finally { soPromptHistory = null; }
     } else {
         messages = buildMessages();
+    }
+    if (!liveOwner && soActiveLoreBlock && Array.isArray(messages)) {
+        const insertAt = (typeof soKbAnchorIndex === 'number' && soKbAnchorIndex >= 0 && soKbAnchorIndex <= messages.length)
+            ? soKbAnchorIndex
+            : Math.max(0, messages.length - 1);
+        messages.splice(insertAt, 0, { role: 'system', content: soActiveLoreBlock });
     }
     // TBW spec D · D1：知识库 = 一条 system 消息，插在建提示词时记下的位置（第一条神谕侧聊轮之前）；'' = 一个字都不加。
     // 扫描关键词用的是要发出去的那份侧聊（不发送的楼不扫；重新生成 / 续写 = 那一趟的历史）。
