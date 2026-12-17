@@ -252,4 +252,6 @@ test('Active LoreCodex <lore_call> multi-hop loop works with zero LoreCodex LLM 
     const finalCall = modelCalls.at(-1);
     assert.match(finalCall.messages[0].content, /故事神谕主动查阅的原著依据/);
     assert.match(finalCall.messages[0].content, /MAX咖啡太甜了/);
+    assert.match(src, /包括后续原著章节原文，供核对伏笔细节/);
+    assert.doesNotMatch(src, /未到当前进度的后续章节会被拦截/);
 });
