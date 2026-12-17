@@ -48505,7 +48505,36 @@ function soFormatPlanningMetadataBlock(meta) {
     if (meta.authorStyle && meta.authorStyle.stylePlotCouplingText) {
         lines.push('风格与事件规模匹配提示：' + String(meta.authorStyle.stylePlotCouplingText).trim());
     }
+    if (typeof meta.bookOverviewText === 'string' && meta.bookOverviewText.trim()) {
+        lines.push('全书卷幕目录：\n' + meta.bookOverviewText.trim());
+    }
     return lines.length ? ('=== LoreCodex 原著概览与作者风格（零额外调用） ===\n' + lines.join('\n')) : '';
+}
+
+const SO_LORE_REACT_GUIDE = [
+    '【LoreCodex 原著检索（按需调用）】',
+    '你可以在正式回答之前，先对照上方的原著卷幕目录、当前故事进度与对话进展，判断是否需要核对原著具体内容：当前阶段的原著情节、某位角色的一贯言行与关系分寸、后续章节的伏笔细节或人物隐情（以防与后续原著前后冲突）。',
+    '需要查阅时，请先单独输出（不要夹带正式回答）：<lore_call>{"queries":["具体检索问题1","具体检索问题2"]}</lore_call>，由 LoreCodex 检索模型翻阅全书并返回带时间线标注的原文；拿到资料后再给出正式回复（如需追查可再调用一次）。',
+    '无需查阅原著时（如日常寒暄、与剧情无关的提问），请直接回答，不要输出 lore_call。',
+    '严守时间线呈现边界：可参考后续原著原文来准确铺垫，但不要把后续章节的大事提前搬到当前上演，也不要让剧中角色提前知晓未发生的事。',
+].join('\n');
+
+function soBuildLoreReActSystemBlock() {
+    const lc = getLoreCodexAPI();
+    if (!lc || typeof lc.askLibrarian !== 'function') return '';
+    let meta = null;
+    try {
+        if (typeof lc.getPlanningMetadata === 'function') meta = lc.getPlanningMetadata({});
+    } catch (_) {}
+    if (meta && typeof meta.then === 'function') meta = null;
+    const metaBlock = soFormatPlanningMetadataBlock(meta);
+    return [metaBlock, SO_LORE_REACT_GUIDE].filter(Boolean).join('\n\n');
+}
+
+function soLoreProgressText(ev) {
+    if (ev == null) return '';
+    if (typeof ev === 'string') return ev;
+    return String(ev.summary || ev.message || ev.text || ev.stage || '');
 }
 
 function soCountLibrarianScenes(res) {
@@ -48855,6 +48884,9 @@ function soExposeHookApi() {
                 if (!lc || typeof lc.executeBookTool !== 'function') return { ok: false, error: 'LoreCodex 未就绪' };
                 return await lc.executeBookTool(toolName, args, opts);
             },
+            getMetadataBlock: () => soBuildLoreReActSystemBlock(),
+            reactGuide: SO_LORE_REACT_GUIDE,
+            parseQueries: (text) => soParseLoreQueries(text),
             askLibrarian: async (opts) => {
                 const lc = getLoreCodexAPI();
                 if (!lc || typeof lc.askLibrarian !== 'function') return { ok: false, error: 'LoreCodex 检索接口未就绪' };
@@ -83376,21 +83408,12 @@ async function generateReply(options = {}) {
         },
     } : null;
 
+    // 真·AI 主动调用：这里只零成本注入「全书卷幕目录 + 作者风格 + 调用说明」（0 次 API 调用），
+    // 由强模型自己判断是否输出 <lore_call>，发送阶段再交给 LoreCodex 检索模型（见 soReactLoreLoop）。
     let soActiveLoreBlock = '';
     if (!activeRegisteredModeId && !diagnoseMode && !lorebookMode && !fixMode && !builderMode && getLoreCodexAPI()) {
-        try {
-            const lastUserText = [...convoForPrompt(rv ? rv.history : undefined)].reverse().find((e) => e && e.role === 'user')?.content || '';
-            const loreRes = await soGatherLoreForTask({
-                taskText: lastUserText,
-                modeId: advisorMode ? 'advisor' : 'main',
-                planMode: advisorMode ? 'advisor' : 'chat',
-                useModelLoop: false,
-                signal: soSendHooks ? soSendHooks.signal : undefined,
-                onStatus: soSendHooks ? soSendHooks.onStatus : undefined,
-            });
-            if (loreRes && loreRes.contextBlock) soActiveLoreBlock = loreRes.contextBlock;
-        } catch (e) { console.warn('[Story Oracle] LoreCodex 主动查阅跳过：', e); }
-        if (replyCtl && replyCtl.signal.aborted) { soAbortEarlyBubble(); return; }
+        try { soActiveLoreBlock = soBuildLoreReActSystemBlock(); }
+        catch (e) { console.warn('[Story Oracle] LoreCodex 目录注入跳过：', e); }
     }
     let messages;
     if (liveOwner) {
@@ -83490,7 +83513,10 @@ async function generateReply(options = {}) {
             const got = await soLiveRun(Object.assign(liveJob, { aEntry, assistantEl, contentEl, clearTyping, signal: replySig, debugPrev: liveDebugPrev }));
             if (got.done) return;
             finalText = got.text;
-        } else if (mc.kind === 'direct') {
+        } else {
+        const soTransmitOnce = async () => {
+        let finalText = '';
+        if (mc.kind === 'direct') {
             const body = {
                 model: mc.model,
                 messages,
@@ -83535,6 +83561,59 @@ async function generateReply(options = {}) {
                 clearTyping();
                 contentEl.textContent = finalText;
             }
+        }
+        return finalText;
+        };
+        finalText = await soTransmitOnce();
+        // 🔁 ReAct：模型输出 <lore_call> = 它自己决定要查原著 → 交给 LoreCodex 检索模型（最多 2 轮），拿到资料后继续生成正式回复。
+        {
+            const lcReact = getLoreCodexAPI();
+            const reactOk = !!lcReact && typeof lcReact.askLibrarian === 'function' && !diagnoseMode && !lorebookMode && !fixMode && !builderMode;
+            let reactHop = 0;
+            while (reactOk && reactHop < 2 && !replySig.aborted) {
+                const reactQueries = soParseLoreQueries(finalText);
+                if (!reactQueries.length) break;
+                reactHop++;
+                const combined = reactQueries.join('；').slice(0, 600);
+                clearTyping();
+                contentEl.classList.remove('so-streaming');
+                contentEl.textContent = '📚 正在调用 LoreCodex 司书检索：「' + combined.slice(0, 80) + '」';
+                let evidence = '';
+                try {
+                    const lcBinding = (typeof lcReact.getBindingState === 'function') ? lcReact.getBindingState() : null;
+                    const res = await lcReact.askLibrarian({
+                        queries: [combined],
+                        purpose: activeRegisteredModeId || (advisorMode ? 'advisor' : 'chat'),
+                        currentOrder: lcBinding && lcBinding.effectiveMaxOrder != null ? lcBinding.effectiveMaxOrder : undefined,
+                        onProgress: (ev) => {
+                            if (replySig.aborted) return;
+                            const t = soLoreProgressText(ev);
+                            contentEl.textContent = '📚 正在调用 LoreCodex 司书检索：「' + combined.slice(0, 80) + '」' + (t ? ('\n→ ' + t) : '');
+                            if (soFollowStream) scrollToBottom();
+                        },
+                        signal: replySig,
+                    });
+                    evidence = soFormatLibrarianEvidence(res);
+                } catch (reactErr) {
+                    if (replySig.aborted) throw reactErr;
+                    console.warn('[Story Oracle] LoreCodex 司书检索失败，改为直接回复：', reactErr);
+                    evidence = '（LoreCodex 检索暂时失败：' + String(reactErr && reactErr.message || reactErr) + '）';
+                }
+                if (sk) sk.text = '';
+                messages.push({ role: 'assistant', content: finalText });
+                messages.push({
+                    role: 'user',
+                    content: '【LoreCodex 检索返回结果】\n' + (evidence || '（未检索到相关原文）')
+                        + '\n\n请基于以上原著资料给出正式回复。' + (reactHop >= 2 ? '本轮不要再输出 lore_call。' : '如还需追查另一处伏笔可再调用一次 lore_call，否则直接给出正式回复。'),
+                });
+                contentEl.textContent = '';
+                finalText = await soTransmitOnce();
+            }
+            if (/<lore_call>|<lore_done>/i.test(finalText)) {
+                finalText = finalText.replace(/<lore_call>[\s\S]*?<\/lore_call>/gi, '').replace(/<lore_done>[\s\S]*?<\/lore_done>/gi, '').trim();
+                if (finalText) contentEl.textContent = finalText;
+            }
+        }
         }
         } catch (stopErr) {
             // ✋ 玩家按了停止、已经流到值得留的字 → 流式画笔收笔、去掉流式样式，气泡换成流到的原文（同非流式那一枝的 textContent = finalText），

@@ -145,6 +145,52 @@ test('StoryOracleAPI.run modeId forwarding, connections API, out.connMode, LoreC
     assert.match(src, /if \(replyCtl && replyCtl\.signal\.aborted\)\s*\{\s*soAbortEarlyBubble\(\);\s*return;\s*\}/);
 });
 
+test('Native ReAct <lore_call> (#53): 0-LLM catalog injection, model-driven lookup, live progress, abort-aware', () => {
+    // generateReply no longer runs a blind pre-call before the model; it only injects 0-LLM metadata + guide
+    assert.doesNotMatch(src, /const loreRes = await soGatherLoreForTask\(\{\s*taskText: lastUserText/);
+    assert.match(src, /soActiveLoreBlock = soBuildLoreReActSystemBlock\(\)/);
+    // transmit is a re-runnable function wrapped by a bounded ReAct loop (max 2 tool rounds)
+    assert.match(src, /const soTransmitOnce = async \(\) => \{/);
+    assert.match(src, /while \(reactOk && reactHop < 2 && !replySig\.aborted\)/);
+    assert.match(src, /soParseLoreQueries\(finalText\)/);
+    assert.match(src, /lcReact\.askLibrarian\(\{[\s\S]*?onProgress:[\s\S]*?signal: replySig/);
+    assert.match(src, /messages\.push\(\{ role: 'assistant', content: finalText \}\)/);
+    assert.match(src, /【LoreCodex 检索返回结果】/);
+
+    const block = sliceBetween('const SO_LORE_DIRECTOR_GUIDE = [', 'function soExposeHookApi() {');
+    const sandbox = {
+        console,
+        window: {
+            parent: {
+                LoreCodexAPI: {
+                    askLibrarian: async () => ({ ok: true }),
+                    getPlanningMetadata: () => ({
+                        corpusName: '测试书',
+                        temporalGate: { orderLabel: '第3章' },
+                        authorStyle: { proseDigestText: '第一人称自嘲' },
+                        bookOverviewText: '第1卷：入学篇；第2卷：文化祭篇',
+                    }),
+                },
+            },
+        },
+        soCallModel: async () => '',
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(`${block}\nthis._exports = { soBuildLoreReActSystemBlock, soParseLoreQueries, soLoreProgressText };`, sandbox);
+    const { soBuildLoreReActSystemBlock, soParseLoreQueries, soLoreProgressText } = sandbox._exports;
+
+    const sys = soBuildLoreReActSystemBlock();
+    assert.match(sys, /全书卷幕目录/);
+    assert.match(sys, /第2卷：文化祭篇/);
+    assert.match(sys, /第一人称自嘲/);
+    assert.match(sys, /<lore_call>/);
+    // greeting: model answers directly -> no queries parsed -> 0 LoreCodex calls
+    assert.deepEqual([...soParseLoreQueries('你好！')], []);
+    assert.deepEqual([...soParseLoreQueries('<lore_call>{"queries":["第3章雪之下态度","文化祭后续伏笔"]}</lore_call>')], ['第3章雪之下态度', '文化祭后续伏笔']);
+    assert.equal(soLoreProgressText({ summary: '展开篇章' }), '展开篇章');
+    assert.equal(soLoreProgressText('精读原文'), '精读原文');
+});
+
 test('Call-frequency guard (#46): 0 extra pre-calls, max 1 askLibrarian call, 0 calls on short chat greetings', async () => {
     const loreEngineBlock = sliceBetween(
         'const SO_LORE_DIRECTOR_GUIDE = [',
