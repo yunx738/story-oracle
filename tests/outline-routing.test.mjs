@@ -140,6 +140,9 @@ test('StoryOracleAPI.run modeId forwarding, connections API, out.connMode, LoreC
     assert.match(src, /globalThis\.AutoRewriteAPI\.shouldDeferPostReply\(Number\(id\)\)/);
     assert.match(src, /lore:\s*\{[\s\S]*?listCorpora[\s\S]*?getBindingState[\s\S]*?setBindingState[\s\S]*?askLibrarian[\s\S]*?runDirectorWithLibrarian/);
     assert.match(src, /soGatherLoreForTask\(/);
+    assert.match(src, /rspec\.onSend\(userText,\s*getCtx\(\),\s*window\.StoryOracleAPI,\s*soSendHooks\)/);
+    assert.match(src, /onStreamPreview:\s*\(txt\)\s*=>/);
+    assert.match(src, /if \(replyCtl && replyCtl\.signal\.aborted\)\s*\{\s*soAbortEarlyBubble\(\);\s*return;\s*\}/);
 });
 
 test('Call-frequency guard (#46): 0 extra pre-calls, max 1 askLibrarian call, 0 calls on short chat greetings', async () => {

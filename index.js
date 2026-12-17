@@ -83319,6 +83319,63 @@ async function generateReply(options = {}) {
     // 这份提示词也不会被发到那个模式的连接上。
     let connMode = soConnModeOf(currentOracleMode());
     const modeOwner = soLiveAllOn() ? soModeOwnerNow() : null;   // 🎚 Stage 3：世界书 / 诊断 / 手动校正 / 工坊（同一刻取）；普通聊天 / 参谋 / 插件模式 = null
+    // 提前创建气泡、生成态与中断器（#47）：确保注册模式 onSend（如大纲第 1/2 步流式预览）与 LoreCodex 检索期间
+    // 立即显示实时进度与流式输出，且点击「⏹ 停止」可随时秒停。
+    let aEntry = null;
+    let assistantEl = null;
+    let contentEl = null;
+    let clearTyping = null;
+    let replyCtl = null;
+    const soEnsureReplyBubble = () => {
+        if (assistantEl) return;
+        aEntry = { id: ++cidSeq, role: 'assistant', content: '' };
+        // TBW spec A · A2：重新生成 / 续写流进一颗【临时气泡】（插在目标那条后面，旧版本一直看得见）；失败时它的「↻ 重试」重跑同一趟。
+        if (rv) aEntry.soRetryOf = { kind: rv.kind, target: rv.target };
+        assistantEl = addMessage('assistant', '', aEntry);
+        aEntry._el = assistantEl;
+        if (rv && rv.target._el && rv.target._el.parentNode === messagesEl) {
+            rv.target._el.after(assistantEl);
+            scrollBubbleToTop(assistantEl);
+        }
+        contentEl = assistantEl.querySelector('.so-content');
+        clearTyping = showTyping(contentEl);
+        setGenerating(true);
+        abortCtl = new AbortController();
+        replyCtl = abortCtl;   // 🧩 这一轮自己的中断器（模块级 abortCtl 会被别的运行改写 / 清空；别家中断的判定只认这一个）
+    };
+    const soAbortEarlyBubble = () => {
+        if (clearTyping) { try { clearTyping(); } catch (_) {} }
+        if (assistantEl) {
+            if (!contentEl || !String(contentEl.textContent || '').trim()) {
+                try { assistantEl.remove(); } catch (_) {}
+            } else {
+                contentEl.textContent = String(contentEl.textContent || '') + '\n\n（已手动停止）';
+            }
+        }
+        if (abortCtl === replyCtl) abortCtl = null;
+        setGenerating(false);
+    };
+    const soNeedEarlyBubble = !liveOwner && (
+        Boolean(activeRegisteredModeId && registeredModes.has(activeRegisteredModeId))
+        || Boolean(!diagnoseMode && !lorebookMode && !fixMode && !builderMode && getLoreCodexAPI())
+    );
+    if (soNeedEarlyBubble) soEnsureReplyBubble();
+    const soSendHooks = replyCtl ? {
+        signal: replyCtl.signal,
+        onStatus: (txt) => {
+            if (replyCtl && replyCtl.signal.aborted) return;
+            if (clearTyping) clearTyping();
+            if (contentEl) contentEl.textContent = String(txt || '');
+            if (soFollowStream) scrollToBottom();
+        },
+        onStreamPreview: (txt) => {
+            if (replyCtl && replyCtl.signal.aborted) return;
+            if (clearTyping) clearTyping();
+            if (contentEl) contentEl.textContent = String(txt || '');
+            if (soFollowStream) scrollToBottom();
+        },
+    } : null;
+
     let soActiveLoreBlock = '';
     if (!activeRegisteredModeId && !diagnoseMode && !lorebookMode && !fixMode && !builderMode && getLoreCodexAPI()) {
         try {
@@ -83328,9 +83385,12 @@ async function generateReply(options = {}) {
                 modeId: advisorMode ? 'advisor' : 'main',
                 planMode: advisorMode ? 'advisor' : 'chat',
                 useModelLoop: false,
+                signal: soSendHooks ? soSendHooks.signal : undefined,
+                onStatus: soSendHooks ? soSendHooks.onStatus : undefined,
             });
             if (loreRes && loreRes.contextBlock) soActiveLoreBlock = loreRes.contextBlock;
         } catch (e) { console.warn('[Story Oracle] LoreCodex 主动查阅跳过：', e); }
+        if (replyCtl && replyCtl.signal.aborted) { soAbortEarlyBubble(); return; }
     }
     let messages;
     if (liveOwner) {
@@ -83342,7 +83402,8 @@ async function generateReply(options = {}) {
         // Hook API：注册模式由插件 onSend 决定发什么（返回 system 字符串或 {system, messages, connMode?}）。插件负责自己的宏替换。
         const rspec = registeredModes.get(activeRegisteredModeId);
         const userText = [...convoForPrompt()].reverse().find((e) => e.role === 'user')?.content || '';   // TBW spec B（S7）：经发送闸
-        let out; try { out = await rspec.onSend(userText, getCtx(), window.StoryOracleAPI); } catch (e) { console.warn('[Story Oracle] 注册模式 onSend 出错：', e); out = ''; }
+        let out; try { out = await rspec.onSend(userText, getCtx(), window.StoryOracleAPI, soSendHooks); } catch (e) { console.warn('[Story Oracle] 注册模式 onSend 出错：', e); out = ''; }
+        if (replyCtl && replyCtl.signal.aborted) { soAbortEarlyBubble(); return; }
         if (out && typeof out === 'object' && typeof out.connMode === 'string' && out.connMode) {
             connMode = soConnModeOf(out.connMode);
         }
@@ -83371,6 +83432,7 @@ async function generateReply(options = {}) {
         if (kbText && liveOwner) liveJob.kbText = kbText;   // 🎚 实时：知识库进最后那条玩家消息（模式指令之后）
         else if (kbText) messages.splice(kbAt < 0 || kbAt > messages.length ? messages.length : kbAt, 0, { role: 'system', content: kbText });
     }
+    if (replyCtl && replyCtl.signal.aborted) { soAbortEarlyBubble(); return; }
     // 🎚 实时：上面等待期间玩家换了模式（或关了这个开关）= 这一趟不要了，什么都不发、不留气泡。
     if (liveOwner && soLiveOwnerNow(s) !== liveOwner) return;
     // Snapshot the exact prompt for the debug viewer (both modes).
@@ -83392,20 +83454,7 @@ async function generateReply(options = {}) {
     };
     if (liveOwner) lastPromptMeta.mode += LIVE_COPY.debugTag;   // 🎚 lastPrompt 等本趟自己的 settings-ready 填（soLiveRun）
     if (modeDebugPrev) modeDebugPrev.tap = lastPrompt;   // 🎚 fu-1：上面那份就是这一发写的（soModeLiveCall 认它）
-    let aEntry = { id: ++cidSeq, role: 'assistant', content: '' };
-    // TBW spec A · A2：重新生成 / 续写流进一颗【临时气泡】（插在目标那条后面，旧版本一直看得见）；失败时它的「↻ 重试」重跑同一趟。
-    if (rv) aEntry.soRetryOf = { kind: rv.kind, target: rv.target };
-    const assistantEl = addMessage('assistant', '', aEntry);
-    aEntry._el = assistantEl;
-    if (rv && rv.target._el && rv.target._el.parentNode === messagesEl) {
-        rv.target._el.after(assistantEl);
-        scrollBubbleToTop(assistantEl);
-    }
-    const contentEl = assistantEl.querySelector('.so-content');
-    const clearTyping = showTyping(contentEl);
-    setGenerating(true);
-    abortCtl = new AbortController();
-    const replyCtl = abortCtl;   // 🧩 这一轮自己的中断器（模块级 abortCtl 会被别的运行改写 / 清空；别家中断的判定只认这一个）
+    soEnsureReplyBubble();
     let modeRx;   // 🎚 Stage 3：实时流式那一发的显示规则画笔（mreq.onFull 第一笔时建；没走实时 = 一直 undefined）
     // ✋ ENABLE_STOP_KEEP：这一趟流到的原文（各条流式路的画笔旁边记一份）+ 开跑时的中止器 / 侧聊记录 / 房间 / 聊天（停下时据此认「还是同一处」）。
     // 旗关 = null，下面每一处都不做事。
