@@ -136,10 +136,10 @@ test('StoryOracleAPI.run modeId forwarding, connections API, out.connMode, LoreC
     assert.match(src, /connections:\s*\{[\s\S]*?listOptions\(\)[\s\S]*?getModeSelection\(modeId\)[\s\S]*?setModeSelection\(modeId,\s*value\)[\s\S]*?getResolvedSummary\(modeId\)[\s\S]*?openConnectionSettings\(focusModeId\)/);
     assert.match(src, /soHookBus\.emit\('connections-change'/);
     assert.match(src, /if \(out && typeof out === 'object' && typeof out\.connMode === 'string' && out\.connMode\)/);
-    assert.match(src, /globalThis\.AutoRewriteAPI\.shouldDeferPostReply\(Number\(messageId\)\)/);
-    assert.match(src, /globalThis\.AutoRewriteAPI\.shouldDeferPostReply\(Number\(id\)\)/);
+    assert.match(src, /ar\.shouldDeferPostReply\(idx\)/);
+    assert.match(src, /const ar = globalThis\.AutoRewriteAPI;[\s\S]*?typeof ar\.subscribe !== 'function'/);
     assert.match(src, /lore:\s*\{[\s\S]*?listCorpora[\s\S]*?getBindingState[\s\S]*?setBindingState[\s\S]*?askLibrarian[\s\S]*?runDirectorWithLibrarian/);
-    assert.match(src, /soGatherLoreForTask\(/);
+    assert.match(src, /gatherForTask: \(opts\) => soGatherLoreViaLibrarian\(opts\)/);
     assert.match(src, /rspec\.onSend\(userText,\s*getCtx\(\),\s*window\.StoryOracleAPI,\s*soSendHooks\)/);
     assert.match(src, /onStreamPreview:\s*\(txt\)\s*=>/);
     assert.match(src, /if \(replyCtl && replyCtl\.signal\.aborted\)\s*\{\s*soAbortEarlyBubble\(\);\s*return;\s*\}/);
@@ -152,8 +152,9 @@ test('Native ReAct <lore_call> (#53): 0-LLM catalog injection, model-driven look
     // transmit is a re-runnable function wrapped by a bounded ReAct loop (max 2 tool rounds)
     assert.match(src, /const soTransmitOnce = async \(\) => \{/);
     assert.match(src, /while \(reactOk && reactHop < 2 && !replySig\.aborted\)/);
-    assert.match(src, /soParseLoreQueries\(finalText\)/);
-    assert.match(src, /lcReact\.askLibrarian\(\{[\s\S]*?onProgress:[\s\S]*?signal: replySig/);
+    assert.match(src, /soParseLoreCalls\(finalText, reactCfg\)/);
+    assert.match(src, /await soRunLoreCalls\(reactCalls,/);
+    assert.match(src, /lc\.askLibrarian\(\{\s*role: g\.role,[\s\S]*?onProgress:[\s\S]*?signal,/);
     assert.match(src, /messages\.push\(\{ role: 'assistant', content: finalText \}\)/);
     assert.match(src, /【LoreCodex 检索返回结果】/);
 
@@ -316,4 +317,127 @@ test('Call-frequency guard (#46): 0 extra pre-calls, max 1 askLibrarian call, 0 
         + '<lore_query>比企谷自嘲习惯</lore_query>'
     );
     assert.deepEqual([...parsed], ['雪之下当前态度', '后续文化祭伏笔', '比企谷自嘲习惯']);
+});
+
+
+function makeLoreSandbox(opts) {
+    const block = sliceBetween('const SO_LORE_DIRECTOR_GUIDE = [', 'function soExposeHookApi() {');
+    const calls = { ask: [], meta: [] };
+    const lore = {
+        getBindingState: () => ({ activeCorpusId: 'canon1', effectiveMaxOrder: 5 }),
+        getPlanningMetadata: (req) => {
+            calls.meta.push(req);
+            return {
+                corpusId: 'canon1',
+                corpusName: '原作书',
+                canonEnabled: req.enableCanon !== false,
+                temporalGate: { orderLabel: '第5章' },
+                authorStyle: { proseDigestText: '第一人称自嘲' },
+                bookOverviewText: '第1卷：入学篇',
+                inspirations: req.enableInspiration
+                    ? [{ corpusId: 'ins1', corpusName: '名作甲', overviewText: '三幕结构', craftNotes: '先抑后扬，悬念层层叠加' }]
+                    : [],
+            };
+        },
+        askLibrarian: async (req) => {
+            calls.ask.push(req);
+            if (typeof req.onProgress === 'function') req.onProgress({ stage: 'rerank', summary: '精排候选', query: req.queries[0] });
+            return { ok: true, formattedEvidenceText: '证据:' + req.role + ':' + req.queries[0] };
+        },
+    };
+    const sandbox = {
+        console,
+        window: { parent: { LoreCodexAPI: lore, StoryOracleOutlineAPI: { getLoreModes: () => opts.modes } } },
+        soCallModel: async () => '',
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(block + '\nthis._e = { getLoreModeConfig, soParseLoreCalls, soBuildLoreReActSystemBlock, soRunLoreCalls, soLoreProgressText };', sandbox);
+    return { e: sandbox._e, calls };
+}
+
+test('Dual-role <lore_call> (#61): canon + inspiration toggles, role-aware parse, dispatch, no jargon', async () => {
+    // both OFF -> inject nothing, ReAct fully disabled
+    {
+        const { e, calls } = makeLoreSandbox({ modes: { enableCanonLookup: false, enableInspirationLookup: false } });
+        assert.equal(e.soBuildLoreReActSystemBlock(), '');
+        assert.equal(calls.meta.length, 0);
+        assert.equal(e.soParseLoreCalls('<lore_call>{"queries":["x"]}</lore_call>', e.getLoreModeConfig()).length, 0);
+    }
+    // default (no StoryOracleOutlineAPI) -> canon only
+    {
+        const { e } = makeLoreSandbox({ modes: undefined });
+        const cfg = e.getLoreModeConfig();
+        assert.equal(cfg.enableCanonLookup, true);
+        assert.equal(cfg.enableInspirationLookup, false);
+    }
+    // canon ON, inspiration ON: both TOC + inspiration craft notes injected, guide explains NOT to copy
+    const { e, calls } = makeLoreSandbox({ modes: { enableCanonLookup: true, enableInspirationLookup: true, inspirationCorpusIds: ['ins1'] } });
+    const sys = e.soBuildLoreReActSystemBlock();
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.meta[0])), { enableCanon: true, enableInspiration: true, inspirationCorpusIds: ['ins1'] });
+    assert.match(sys, /全书卷幕目录/);
+    assert.match(sys, /灵感参考小说/);
+    assert.match(sys, /先抑后扬，悬念层层叠加/);
+    assert.match(sys, /严禁照抄原书的人名、世界观设定或具体桥段/);
+    assert.match(sys, /"role":"inspiration"/);
+    assert.match(sys, /"role":"canon"/);
+    assert.doesNotMatch(sys, /防剧透门控|叙事重力|人设锁|OOC|ReAct/);
+
+    // inspiration only: canon part absent, canon calls ignored
+    {
+        const r = makeLoreSandbox({ modes: { enableCanonLookup: false, enableInspirationLookup: true, inspirationCorpusIds: ['ins1'] } });
+        const s2 = r.e.soBuildLoreReActSystemBlock();
+        assert.doesNotMatch(s2, /全书卷幕目录/);
+        assert.match(s2, /名作甲/);
+        const cfg2 = r.e.getLoreModeConfig();
+        assert.equal(r.e.soParseLoreCalls('<lore_call>{"role":"canon","queries":["a"]}</lore_call>', cfg2).length, 0);
+        // role-less defaults to inspiration when canon OFF
+        const rl = r.e.soParseLoreCalls('<lore_call>{"queries":["a"]}</lore_call>', cfg2);
+        assert.equal(rl.length, 1);
+        assert.equal(rl[0].role, 'inspiration');
+    }
+
+    // multiple tags in the same turn, role + corpusId parsing, backward-compatible role-less -> canon
+    const cfg = e.getLoreModeConfig();
+    const parsed = e.soParseLoreCalls(
+        '<lore_call>{"role":"canon","queries":["雪之下态度"]}</lore_call>'
+        + '<lore_call>{"role":"inspiration","corpusId":"ins1","queries":["悬念铺垫手法"]}</lore_call>'
+        + '<lore_call>{"queries":["无角色默认"]}</lore_call>', cfg);
+    assert.equal(parsed.length, 3);
+    assert.equal(parsed[0].role, 'canon');
+    assert.equal(parsed[1].role, 'inspiration');
+    assert.equal(parsed[1].corpusId, 'ins1');
+    assert.equal(parsed[2].role, 'canon');
+
+    // dispatch: grouped per (role, corpus), capped, role + corpus forwarded, onProgress object -> readable text (no [object Object])
+    const seen = [];
+    const evidence = await e.soRunLoreCalls(parsed, { cfg, purpose: 'chat', onProgress: (t) => seen.push(t) });
+    assert.equal(calls.ask.length, 2);
+    assert.equal(calls.ask[0].role, 'canon');
+    assert.equal(calls.ask[0].queries.length, 1);
+    assert.equal(calls.ask[1].role, 'inspiration');
+    assert.equal(calls.ask[1].corpusId, 'ins1');
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.ask[1].inspirationCorpusIds)), ['ins1']);
+    assert.match(evidence, /原作检索结果/);
+    assert.match(evidence, /灵感参考小说检索结果/);
+    assert.ok(seen.some((t) => t.includes('精排候选')));
+    assert.ok(!seen.some((t) => t.includes('[object Object]')));
+    assert.equal(e.soLoreProgressText({ query: 'q' }), 'q');
+});
+
+test('Audit fixes (#61): early-bubble cleanup, AutoRewrite re-run, onProgress objects, no stray tags', () => {
+    // outer finally can see hoisted variables and cleans up an early bubble when main try never started
+    assert.match(src, /let soMainTryEntered = false;[\s\S]*?let liveTok = null;/);
+    assert.match(src, /if \(assistantEl && !soMainTryEntered\)/);
+    assert.match(src, /soMainTryEntered = true;\s*try \{/);
+    // plugin that already handled lore can opt out of the native loop
+    assert.match(src, /out\.loreReact === false\) soLoreReactOff = true/);
+    // deferral re-runs once after Auto-Rewrite settles instead of silently dropping post-reply work
+    assert.match(src, /function soDeferToAutoRewrite\(kind, id, type, rerun\)/);
+    assert.match(src, /soDeferToAutoRewrite\('post', messageId, type, \(\) => maybePostReply\(messageId, type\)\)/);
+    assert.match(src, /soDeferToAutoRewrite\('nbeat', id, type, \(\) => nbeatOnMessageReceived\(id, type\)\)/);
+    // arc compiler no longer does a blind pre-call, it runs the same in-flight tool use
+    assert.doesNotMatch(src, /soGatherLoreForTask\(\{\s*taskText: '弧线贯穿线/);
+    assert.match(src, /soRunLoreCalls\(calls, \{ cfg: loreCfg, purpose: 'arc' \}\)/);
+    // librarian helper no longer stringifies progress objects
+    assert.doesNotMatch(src, /onStatus\('📚 LoreCodex 检索中：' \+ String\(msg \|\| ''\)\)/);
 });
