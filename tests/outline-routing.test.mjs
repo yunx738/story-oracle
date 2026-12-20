@@ -148,10 +148,11 @@ test('StoryOracleAPI.run modeId forwarding, connections API, out.connMode, LoreC
 test('Native ReAct <lore_call> (#53): 0-LLM catalog injection, model-driven lookup, live progress, abort-aware', () => {
     // generateReply no longer runs a blind pre-call before the model; it only injects 0-LLM metadata + guide
     assert.doesNotMatch(src, /const loreRes = await soGatherLoreForTask\(\{\s*taskText: lastUserText/);
-    assert.match(src, /soActiveLoreBlock = soBuildLoreReActSystemBlock\(\)/);
-    // transmit is a re-runnable function wrapped by a bounded ReAct loop (max 2 tool rounds)
+    assert.match(src, /soActiveLoreParts = await soBuildLoreReActPartsAsync\(\)/);
+    // transmit is a re-runnable function wrapped by a bounded ReAct loop (max 2 tool rounds, incl. liveOwner)
     assert.match(src, /const soTransmitOnce = async \(\) => \{/);
-    assert.match(src, /while \(reactOk && reactHop < 2 && !replySig\.aborted\)/);
+    assert.match(src, /const soSendOneRound = async \(\) => \{/);
+    assert.match(src, /while \(reactOk && reactHop < SO_LORE_MAX_ROUNDS && !replySig\.aborted\)/);
     assert.match(src, /soParseLoreCalls\(finalText, reactCfg\)/);
     assert.match(src, /await soRunLoreCalls\(reactCalls,/);
     assert.match(src, /lc\.askLibrarian\(\{\s*role: g\.role,[\s\S]*?onProgress:[\s\S]*?signal,/);
@@ -440,4 +441,162 @@ test('Audit fixes (#61): early-bubble cleanup, AutoRewrite re-run, onProgress ob
     assert.match(src, /soRunLoreCalls\(calls, \{ cfg: loreCfg, purpose: 'arc' \}\)/);
     // librarian helper no longer stringifies progress objects
     assert.doesNotMatch(src, /onStatus\('📚 LoreCodex 检索中：' \+ String\(msg \|\| ''\)\)/);
+});
+
+test('LoreCodex-first priority, async metadata Promise resolution, and 2-calls-per-turn (#11/#15/#16)', async () => {
+    const block = sliceBetween('const SO_LORE_DIRECTOR_GUIDE = [', 'function soExposeHookApi() {');
+    const calls = { ask: [], meta: [] };
+    let abortOnFirst = false;
+    const ctl = new AbortController();
+    const lore = {
+        apiVersion: 2,
+        capabilities: { maxCallsPerTurn: 2, supportsParallelCalls: true, supportsDualRole: true, supportsInspiration: true, supportsCallIndex: true },
+        getBindingState: () => ({ activeCorpusId: 'canon1', effectiveMaxOrder: 7 }),
+        getPlanningMetadata: async (req) => {
+            calls.meta.push(req);
+            return {
+                corpusId: 'canon1',
+                corpusName: '异步原作书',
+                canonEnabled: req.enableCanon !== false,
+                temporalGate: { orderLabel: '第7章' },
+                authorStyle: { proseDigestText: '克制留白与潜台词' },
+                bookOverviewText: '第1卷：相识；第2卷：决裂；第3卷：重逢',
+                inspirations: req.enableInspiration
+                    ? [
+                        { corpusId: 'ins1', corpusName: '灵感甲', overviewText: '悬疑三幕', craftNotes: '双线交叉推进' },
+                        { corpusId: 'ins2', corpusName: '灵感乙', overviewText: '群像群戏', craftNotes: '视角切换制造反差' },
+                    ]
+                    : [],
+            };
+        },
+        askLibrarian: async (req) => {
+            calls.ask.push(req);
+            if (typeof req.onProgress === 'function') req.onProgress({ summary: '检索第' + req.callIndex + '项' });
+            if (abortOnFirst && req.callIndex === 1) ctl.abort();
+            return { ok: true, formattedEvidenceText: '证据[' + req.callIndex + '/' + req.callTotal + ']:' + req.role + ':' + (req.corpusId || 'canon') + ':' + req.queries[0] };
+        },
+    };
+    const sandbox = {
+        console,
+        window: {
+            parent: {
+                LoreCodexAPI: lore,
+                StoryOracleOutlineAPI: { getLoreModes: () => ({ enableCanonLookup: true, enableInspirationLookup: true, inspirationCorpusIds: ['ins1', 'ins2'] }) },
+            },
+        },
+        soCallModel: async () => '',
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(
+        `${block}\nthis._e = { SO_LORE_MAX_CALLS_PER_TURN, SO_LORE_MAX_ROUNDS, getLoreModeConfig, soBuildLoreReActSystemBlock, soBuildLoreReActPartsAsync, soBuildLoreReActSystemBlockAsync, soBuildLoreRound0Reminder, soParseLoreCalls, soPlanLoreCalls, soRunLoreCalls, soStripLoreTags };`,
+        sandbox
+    );
+    const e = sandbox._e;
+    const cfg = e.getLoreModeConfig();
+
+    assert.equal(e.SO_LORE_MAX_CALLS_PER_TURN, 2);
+    assert.equal(e.SO_LORE_MAX_ROUNDS, 2);
+
+    // 1. Sync wrapper drops async Promise (legacy contract), while async builder resolves full TOC + style + inspirations!
+    const syncText = e.soBuildLoreReActSystemBlock(cfg);
+    assert.doesNotMatch(syncText, /第2卷：决裂/);
+    const parts = await e.soBuildLoreReActPartsAsync(cfg);
+    assert.match(parts.block, /异步原作书/);
+    assert.match(parts.block, /第2卷：决裂/);
+    assert.match(parts.block, /仅章节标题索引，非原著正文/);
+    assert.match(parts.block, /强制优先查书原则/);
+    assert.match(parts.block, /克制留白与潜台词/);
+    assert.match(parts.block, /灵感甲/);
+    assert.match(parts.block, /灵感乙/);
+    assert.match(parts.block, /同轮双查原作/);
+    assert.match(parts.block, /防跳时间漏大事/);
+    assert.match(parts.block, /紧邻的后续连续章节/);
+    assert.match(parts.block, /低密度与原创过渡原则/);
+    assert.match(parts.block, /自由发挥[\s\S]*?把中间具体可以发生的情节推进与互动空间写清楚/);
+    assert.match(parts.round0Reminder, /第 0 轮查书优先提醒/);
+    assert.match(parts.round0Reminder, /禁止提前输出最终回复或 <StoryPlan>\/<StorySequence>\/<ArcBeat>\/<plot_outline>\/<pre>/);
+    assert.doesNotMatch(parts.block + '\n' + parts.round0Reminder, /防剧透门控|叙事重力|人设锁|OOC|ReAct|日常小事|差事|家务|习惯摩擦|借还物品|放学绕路|随身小物|何时何地/);
+    assert.match(src, /防跳时间与降密度[\s\S]*?承前启后自由补写中间情节/);
+    assert.match(src, /推进时间前须先核对紧邻当前节点的连续章节是否还有中间事件[\s\S]*?自由发挥/);
+    assert.equal(await e.soBuildLoreReActSystemBlockAsync(cfg), parts.block);
+
+    // 2. Two separate canon <lore_call> blocks execute as 2 SEPARATE askLibrarian calls (NOT collapsed!)
+    calls.ask.length = 0;
+    const progress1 = [];
+    const dualCanon = e.soParseLoreCalls(
+        '<lore_call>{"role":"canon","queries":["第7章当前场景与言行"]}</lore_call>'
+        + '<lore_call>{"role":"canon","queries":["第12章后续伏笔与冲突红线"]}</lore_call>',
+        cfg
+    );
+    assert.equal(dualCanon.length, 2);
+    const ev1 = await e.soRunLoreCalls(dualCanon, { cfg, purpose: 'chat', onProgress: (t) => progress1.push(t) });
+    assert.equal(calls.ask.length, 2);
+    assert.equal(calls.ask[0].role, 'canon');
+    assert.equal(calls.ask[0].queries[0], '第7章当前场景与言行');
+    assert.equal(calls.ask[0].callIndex, 1);
+    assert.equal(calls.ask[0].callTotal, 2);
+    assert.equal(calls.ask[0].currentOrder, 7);
+    assert.equal(calls.ask[1].role, 'canon');
+    assert.equal(calls.ask[1].queries[0], '第12章后续伏笔与冲突红线');
+    assert.equal(calls.ask[1].callIndex, 2);
+    assert.equal(calls.ask[1].callTotal, 2);
+    assert.ok(progress1.some((p) => p.includes('[1/2]')));
+    assert.ok(progress1.some((p) => p.includes('[2/2]')));
+    assert.match(ev1, /【原作检索结果 1\/2（第7章当前场景与言行）】/);
+    assert.match(ev1, /【原作检索结果 2\/2（第12章后续伏笔与冲突红线）】/);
+
+    // 3. Two distinct inspiration corpora execute as 2 separate calls (including corpus_id & string queries)
+    calls.ask.length = 0;
+    const dualIns = e.soParseLoreCalls(
+        '<lore_call>{"role":"灵感","corpus_id":"ins1","queries":"悬念切入法"}</lore_call>'
+        + '<lore_call>{"role":"inspiration","corpusId":"ins2","queries":["群像转折法"]}</lore_call>',
+        cfg
+    );
+    assert.equal(dualIns.length, 2);
+    await e.soRunLoreCalls(dualIns, { cfg, purpose: 'advisor' });
+    assert.equal(calls.ask.length, 2);
+    assert.equal(calls.ask[0].corpusId, 'ins1');
+    assert.equal(calls.ask[1].corpusId, 'ins2');
+
+    // 4. Single <lore_call> with 2 queries stays 1 askLibrarian call (unified #15/#16 contract)
+    calls.ask.length = 0;
+    const singleMulti = e.soParseLoreCalls('<lore_call>{"role":"canon","queries":["问题A","问题B"]}</lore_call>', cfg);
+    assert.equal(singleMulti.length, 1);
+    await e.soRunLoreCalls(singleMulti, { cfg, purpose: 'chat' });
+    assert.equal(calls.ask.length, 1);
+    assert.equal(calls.ask[0].callIndex, 1);
+    assert.equal(calls.ask[0].callTotal, 1);
+    assert.equal(calls.ask[0].queries[0], '问题A；问题B');
+
+    // 5. >2 <lore_call> blocks merge excess into matching slot (never silently dropped)
+    const planned3 = e.soPlanLoreCalls([
+        { role: 'canon', corpusId: '', queries: ['甲'] },
+        { role: 'inspiration', corpusId: 'ins1', queries: ['乙'] },
+        { role: 'canon', corpusId: '', queries: ['丙'] },
+    ], 2);
+    assert.equal(planned3.length, 2);
+    assert.deepEqual([...planned3[0].queries], ['甲', '丙']);
+    assert.deepEqual([...planned3[1].queries], ['乙']);
+
+    // 6. AbortSignal after call 1 cancels before starting call 2
+    calls.ask.length = 0;
+    abortOnFirst = true;
+    await e.soRunLoreCalls(dualCanon, { cfg, purpose: 'chat', signal: ctl.signal });
+    assert.equal(calls.ask.length, 1);
+
+    // 7. soStripLoreTags strips <lore_call>, <lore_query>, and <lore_done>
+    assert.equal(
+        e.soStripLoreTags('<lore_call>{"queries":["x"]}</lore_call>\n正文\n<lore_query>y</lore_query><lore_done>ok</lore_done>'),
+        '正文'
+    );
+
+    // 8. Source wiring checks: liveOwner ReAct loop, Round-0 reminder backup/restore, callCompiler async, API exports
+    assert.match(src, /getMetadataBlockAsync:\s*\(cfgIn\)\s*=>\s*soBuildLoreReActSystemBlockAsync\(cfgIn\)/);
+    assert.match(src, /buildRound0PriorityReminder:\s*\(flags\)\s*=>\s*soBuildLoreRound0Reminder\(flags\)/);
+    assert.match(src, /stripLoreTags:\s*\(text\)\s*=>\s*soStripLoreTags\(text\)/);
+    assert.match(src, /maxCallsPerTurn:\s*SO_LORE_MAX_CALLS_PER_TURN/);
+    assert.match(src, /planCalls:\s*\(calls,\s*maxCalls\)\s*=>\s*soPlanLoreCalls\(calls,\s*maxCalls\)/);
+    assert.match(src, /loreParts = await soBuildLoreReActPartsAsync\(loreCfg\)/);
+    assert.match(src, /if \(soRound0UserBackup\) \{\s*messages\[soRound0UserBackup\.index\] = soRound0UserBackup\.msg;/);
+    assert.match(src, /if \(liveOwner\) \{\s*liveJob\.kbText = \[soLiveBaseKb, soActiveLoreParts\.metaBlock\]/);
 });
