@@ -511,13 +511,13 @@ test('LoreCodex-first priority, async metadata Promise resolution, and 2-calls-p
     assert.match(parts.block, /同轮双查原作/);
     assert.match(parts.block, /防跳时间漏大事/);
     assert.match(parts.block, /紧邻的后续连续章节/);
-    assert.match(parts.block, /低密度与原创过渡原则/);
-    assert.match(parts.block, /自由发挥[\s\S]*?把中间具体可以发生的情节推进与互动空间写清楚/);
+    assert.match(parts.block, /规划边界提醒（不限定情节数量与形式）/);
+    assert.match(parts.block, /自由发挥[\s\S]*?把前后节点之间具体可以发生的情节推进与互动空间写清楚/);
     assert.match(parts.round0Reminder, /第 0 轮查书优先提醒/);
     assert.match(parts.round0Reminder, /禁止提前输出最终回复或 <StoryPlan>\/<StorySequence>\/<ArcBeat>\/<plot_outline>\/<pre>/);
-    assert.doesNotMatch(parts.block + '\n' + parts.round0Reminder, /防剧透门控|叙事重力|人设锁|OOC|ReAct|日常小事|差事|家务|习惯摩擦|借还物品|放学绕路|随身小物|何时何地/);
-    assert.match(src, /防跳时间与降密度[\s\S]*?承前启后自由补写中间情节/);
-    assert.match(src, /推进时间前须先核对紧邻当前节点的连续章节是否还有中间事件[\s\S]*?自由发挥/);
+    assert.doesNotMatch(parts.block + '\n' + parts.round0Reminder, /防剧透门控|叙事重力|人设锁|OOC|ReAct|日常小事|差事|家务|习惯摩擦|借还物品|放学绕路|随身小物|何时何地|1～2\s*个场景|2～3\s*件|少量核心/);
+    assert.match(src, /构思边界提醒（不限定情节数量与形式[\s\S]*?可以做什么[\s\S]*?不能做什么/);
+    assert.match(src, /（构思边界提醒，不限定数量与形式）[\s\S]*?自由发挥/);
     assert.equal(await e.soBuildLoreReActSystemBlockAsync(cfg), parts.block);
 
     // 2. Two separate canon <lore_call> blocks execute as 2 SEPARATE askLibrarian calls (NOT collapsed!)
