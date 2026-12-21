@@ -5856,3 +5856,31 @@ body.so-skin-background #so-live {
     #so-window .so-msg.so-thr-waiting .so-content { border-color: var(--so-accent); background: var(--SmartThemeBotMesBlurTintColor, rgba(255, 255, 255, 0.05)); }
     .so-thr-wait-pill { border: 1px solid var(--so-accent); }
 }
+
+/* Mobile Luker GPU optimization: eliminate double/triple stacked backdrop-filter blur over near-opaque panels */
+@media (max-width: 768px), (pointer: coarse) {
+    #so-window:not(.so-fullscreen) {
+        backdrop-filter: blur(4px);
+        -webkit-backdrop-filter: blur(4px);
+    }
+    #so-window.so-fullscreen,
+    #so-debug,
+    #so-summary,
+    #so-curate,
+    #so-extraparams,
+    #so-autowarn,
+    #so-fixwarn,
+    #so-fixsel,
+    #so-fixsel-card,
+    #so-smartsel,
+    #so-smartsel-card,
+    #so-fixhub,
+    #so-fixhub-card,
+    #so-fixshare,
+    #so-fixshare-card,
+    #so-vh,
+    #so-vh-card {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+    }
+}
